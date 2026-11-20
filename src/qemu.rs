@@ -102,7 +102,7 @@ pub fn command_line(
         cd.push_str(&format!(",file={}", qarg(Path::new(iso))));
     }
     push(&["-drive", &cd]);
-    push(&["-device", &format!("ide-cd,drive=cd0,bus=ide.1,id=cd{}", if cd_first { ",bootindex=1" } else { ",bootindex=3" })]);
+    push(&["-device", &format!("ide-cd,drive=cd0,bus=ide.1,id=cdrom0{}", if cd_first { ",bootindex=1" } else { ",bootindex=3" })]);
     // network
     match m.network {
         NetworkMode::Nat => {
@@ -121,6 +121,11 @@ pub fn command_line(
     }
     // display: served by VNC on a Unix socket only this user can open; the app draws it
     push(&["-vga", "none", "-device", "virtio-vga", "-display", "none", "-vnc", &format!("unix:{}", paths.vnc.display())]);
+    // the vsock for the integrated mode (programs of the machine as windows here). Present from the start: q35's
+    // root bus cannot take it later
+    if host.vsock {
+        push(&["-device", &format!("vhost-vsock-pci,guest-cid={},id=vsock0", crate::integrated::cid(&m.id))]);
+    }
     // guest channels: the agent and the clipboard
     push(&["-device", "virtio-serial-pci,id=vser"]);
     push(&[
@@ -287,6 +292,8 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     }
     let args = command_line(m, lib, host, &paths, opts, &usb, host_audio());
     let out = Command::new(QEMU).args(&args).output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
+    // what the machine started with: settings changed later apply at the next start (see settings::pending)
+    let _ = std::fs::write(paths.dir.join("started.json"), serde_json::to_vec(m).unwrap_or_default());
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(explain(&err));
@@ -378,10 +385,10 @@ pub fn change_cd(lib: &Library, id: &str, iso: Option<&Path>) -> Result<(), Stri
         Some(p) => q
             .execute(
                 "blockdev-change-medium",
-                Some(json!({ "id": "cd0", "filename": p.display().to_string(), "format": "raw", "read-only-mode": "read-only" })),
+                Some(json!({ "id": "cdrom0", "filename": p.display().to_string(), "format": "raw", "read-only-mode": "read-only" })),
             )
             .map(|_| ()),
-        None => q.execute("eject", Some(json!({ "id": "cd0", "force": true }))).map(|_| ()),
+        None => q.execute("eject", Some(json!({ "id": "cdrom0", "force": true }))).map(|_| ()),
     }
 }
 
@@ -398,6 +405,51 @@ pub fn usb_attach(lib: &Library, id: &str, vendor: &str, product: &str, on: bool
     } else {
         q.execute("device_del", Some(json!({ "id": dev }))).map(|_| ())
     }
+}
+
+/// Forwards a port while the machine runs (QEMU's user network takes it at once).
+pub fn hostfwd(lib: &Library, id: &str, proto: &str, host: u16, guest: u16, add: bool) -> Result<(), String> {
+    let mut q = qmp(lib, id)?;
+    let line = if add { format!("hostfwd_add net0 {proto}::{host}-:{guest}") } else { format!("hostfwd_remove net0 {proto}::{host}") };
+    let out = q.execute("human-monitor-command", Some(json!({ "command-line": line })))?;
+    // the monitor answers in words: removing says "… removed", a failure says what failed
+    let text = out.as_str().unwrap_or("").trim().to_string();
+    let low = text.to_lowercase();
+    if text.is_empty() || (low.contains("removed") && !low.contains("not")) {
+        Ok(())
+    } else {
+        Err(text)
+    }
+}
+
+/// A monitor command's text answer (for checks: "info usernet", "info qtree"…).
+pub fn monitor(lib: &Library, id: &str, line: &str) -> Result<String, String> {
+    let mut q = qmp(lib, id)?;
+    q.execute("human-monitor-command", Some(json!({ "command-line": line }))).map(|v| v.as_str().unwrap_or("").to_string())
+}
+
+/// The machine as it was when it started (None when it is off or started by an older version).
+pub fn started_with(lib: &Library, id: &str) -> Option<Machine> {
+    if !is_running(lib, id) {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(run_paths(lib, id).dir.join("started.json")).ok()?).ok()
+}
+
+/// Shuts the machine down (asking the guest first, then for real after `grace`) and starts it again with its
+/// current settings.
+pub fn restart_with_new_settings(lib: &Library, m: &Machine, host: &Host, grace: Duration) -> Result<Notices, String> {
+    if is_running(lib, &m.id) {
+        let _ = shutdown(lib, &m.id);
+        let t0 = std::time::Instant::now();
+        while is_running(lib, &m.id) && t0.elapsed() < grace {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if is_running(lib, &m.id) {
+            kill(lib, &m.id)?;
+        }
+    }
+    start(lib, m, host, StartOptions::default())
 }
 
 /// Saves a picture of the machine's screen (PNG).
@@ -637,6 +689,7 @@ mod tests {
             ovmf_secure_vars: Some("/fw/SECVARS.fd".into()),
             swtpm: false,
             free_bytes: 0,
+            vsock: true,
         }
     }
 
@@ -662,10 +715,11 @@ mod tests {
         assert!(a.contains("file=/fw/CODE.fd") && a.contains("file=/lib/lab/efivars.fd"));
         assert!(a.contains("driver=qcow2,file=disk0-file,node-name=disk0"));
         assert!(a.contains("virtio-blk-pci,drive=disk0,id=vd0,bootindex=2"));
-        assert!(a.contains("ide-cd,drive=cd0,bus=ide.1,id=cd,bootindex=1"));
+        assert!(a.contains("ide-cd,drive=cd0,bus=ide.1,id=cdrom0,bootindex=1"));
         assert!(a.contains("hostfwd=tcp::2222-:22"));
         assert!(a.contains("usb-host,bus=xhci.0,vendorid=0x0781,productid=0x5581"));
         assert!(a.contains("-display none -vnc unix:"));
+        assert!(a.contains(&format!("vhost-vsock-pci,guest-cid={},id=vsock0", crate::integrated::cid("lab"))));
         assert!(a.contains("qemu-vdagent,id=vdagent0,clipboard=on") && a.contains("name=com.redhat.spice.0,id=vdport0"));
         assert!(a.contains("mount_tag=raiz,security_model=none,id=fs0,readonly=on"));
         assert!(a.contains("-audiodev pa,id=snd0") && a.contains("hda-output"));

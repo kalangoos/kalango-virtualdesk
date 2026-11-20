@@ -123,7 +123,7 @@ def recursos():
     text(L, 0, 432, "Inicialização", 13, 500)
     seg = inst("segmented", L, 0, 456, {"Flutuante": "UEFI", "Fixa": "UEFI + Secure Boot", "Lateral": "BIOS"}, w=420)
     _ = seg
-    for i, (lab, on) in enumerate([("Compartilhar a pasta Downloads com a máquina", True), ("Área de transferência compartilhada", True),
+    for i, (lab, on) in enumerate([("Compartilhar a pasta Downloads (somente leitura)", False), ("Área de transferência compartilhada", True),
                                     ("Ligar a máquina e abrir a instalação ao terminar", True), ("Sem rede (máquina isolada)", False)]):
         inst("check_on" if on else "check_off", L, 0, 516 + i * 34, {"Rótulo": lab})
     # summary
@@ -152,12 +152,9 @@ def recursos():
     sw = inst("switch_on", sug, 708 - 12 - 40, 14)
     _ = sw
     caps(R, 20, 500, "Pastas compartilhadas")
-    row = frame(R, 20, 524, 708, 44, "pasta", fill="sunken", radius=6)
-    icon(row, "folder", 8, 10, "accent")
-    text(row, 40, 13, "~/Downloads", 12, 500)
-    text(row, 160, 13, "→  na máquina: /mnt/Downloads", 12, 400, "muted")
-    chip(row, 708 - 12 - 82, 12, "leitura e escrita", "muted", 0.08)
-    text(R, 20, 584, "+ Adicionar pasta", 12, 500, "accent_text")
+    text(R, 20, 524, "Nenhuma: a máquina não vê os seus arquivos. Compartilhar é uma escolha sua,", 12, 400, "muted")
+    text(R, 20, 542, "e entra só como leitura — dá para liberar escrita depois em Ajustes.", 12, 400, "muted")
+    text(R, 20, 574, "+ Escolher pasta", 12, 500, "accent_text")
     footer(c, "Criar máquina", "Voltar", "Passo 2 de 3 · tudo pode ser mudado depois em Ajustes da máquina")
     annotate(win, "Motion: os controles deslizantes movem o preenchimento das barras do resumo ao vivo (mola rápida "
                   "520/38/1). Passar do recomendado pinta o valor de gold e mostra o aviso embaixo com fade de 120 ms. "

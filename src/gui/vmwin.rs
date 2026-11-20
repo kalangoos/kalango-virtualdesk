@@ -50,6 +50,9 @@ pub fn open(ui: &Rc<Ui>, id: &str) {
     SENDERS.with(|s| s.borrow_mut().insert(id.to_string(), Rc::downgrade(&w.display)));
     ui.vm_windows.borrow_mut().insert(id.to_string(), w.window.clone().upcast());
     w.window.present();
+    if m.fullscreen_on_start {
+        w.window.fullscreen();
+    }
     if let Ok(path) = std::env::var("KALANGO_VIRTUALDESK_CAPTURA_MAQUINA") {
         super::capture_later(w.window.upcast_ref(), path, None);
     }
@@ -149,6 +152,8 @@ fn build(ui: &Rc<Ui>, m: &crate::model::Machine) -> Rc<Win> {
     tools.append(&devices);
     let folders = tool_button("folder", tr("Folders"), "text", false);
     tools.append(&folders);
+    let integrate = tool_button("layers", tr("Integrate"), "text", false);
+    tools.append(&integrate);
     let clip = tool_button("clip", tr("Clipboard"), "accent_text", false);
     tools.append(&clip);
     tools.append(&group_separator());
@@ -311,6 +316,16 @@ fn build(ui: &Rc<Ui>, m: &crate::model::Machine) -> Rc<Win> {
     {
         let s = sheet.clone();
         close_sheet.connect_clicked(move |_| s.set_reveal_child(false));
+    }
+    {
+        let (u, id, ov) = (ui.clone(), m.id.clone(), body.clone());
+        integrate.connect_clicked(move |_| {
+            if super::integrado::active(&u, &id) {
+                super::integrado::leave_mode(&u, &id);
+            } else {
+                super::integrado::sheet(&u, &id, &ov);
+            }
+        });
     }
     {
         let (u, w) = (ui.clone(), win.clone());

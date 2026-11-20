@@ -181,14 +181,15 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
         mem: scale(0.5, (host.memory_mb as f64 / 1024.0).floor().max(1.0), 0.5, 2.0),
         disk_gb: scale(4.0, 512.0, 1.0, 20.0),
         firmware: Cell::new(0),
-        share_downloads: gtk::CheckButton::with_label(tr("Share the Downloads folder with the machine")),
+        share_downloads: gtk::CheckButton::with_label(tr("Share the Downloads folder (read only)")),
         clipboard: gtk::CheckButton::with_label(tr("Shared clipboard")),
         start_after: gtk::CheckButton::with_label(tr("Start the machine and open the installation when done")),
         isolated: gtk::CheckButton::with_label(tr("No network (isolated machine)")),
         download: RefCell::new(None),
         busy: Cell::new(false),
     });
-    w.share_downloads.set_active(true);
+    // the person's files stay out of the machine unless they choose otherwise (and then only for reading)
+    w.share_downloads.set_active(false);
     w.clipboard.set_active(true);
     w.start_after.set_active(true);
     WIZ.with(|x| *x.borrow_mut() = Some(w.clone()));
@@ -817,16 +818,23 @@ fn fill_summary(ui: &Rc<Ui>, w: &Rc<Wiz>) {
         n.set_margin_top(16);
         s.append(&n);
     }
-    if w.share_downloads.is_active() {
-        let c = caps(tr("Shared folders"));
-        c.set_margin_top(24);
-        s.append(&c);
+    let c = caps(tr("Shared folders"));
+    c.set_margin_top(24);
+    s.append(&c);
+    if !w.share_downloads.is_active() {
+        let n = para(
+            tr("None: the machine does not see your files. Sharing is your choice, and starts read only — writing can be allowed later in Settings."),
+            "ka-fraco",
+        );
+        n.set_margin_top(10);
+        s.append(&n);
+    } else {
         let r = hbox(10, "ka-poco ka-linha-pasta");
         r.set_margin_top(10);
         r.append(&icons::icon("folder", "accent", 24));
         r.append(&label(&dl_dir().display().to_string(), "ka-texto-medio"));
         r.append(&line(&trf("→ in the machine: tag “{t}”", &[("t", tag_for(&dl_dir().display().to_string()))]), "ka-fraco"));
-        r.append(&chip(tr("read and write"), "muted"));
+        r.append(&chip(tr("read only"), "gold"));
         s.append(&r);
     }
 }
@@ -866,7 +874,7 @@ fn create(ui: &Rc<Ui>, w: &Rc<Wiz>) {
     m.network = if w.isolated.is_active() { NetworkMode::None } else { NetworkMode::Nat };
     if w.share_downloads.is_active() {
         let d = dl_dir().display().to_string();
-        m.shared.push(SharedFolder { tag: tag_for(&d), path: d, read_only: false });
+        m.shared.push(SharedFolder { tag: tag_for(&d), path: d, read_only: true });
     }
     w.busy.set(true);
     goto(ui, w, 2);

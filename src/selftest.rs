@@ -324,3 +324,247 @@ pub fn ascii_key(c: char) -> (u32, u32, bool) {
         }
     }
 }
+
+/// `kalango-virtualdesk --testar-ajustes <pasta> <imagem.iso>`: every setting of the Ajustes screen changed through
+/// [`crate::settings::apply`] (the same call the window makes) on a real machine, and its effect read back from
+/// QEMU (QMP, the monitor, its command line) and from inside the guest (through the guest agent).
+pub fn settings(dir: &Path, iso: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let iso = &std::fs::canonicalize(iso).map_err(|e| e.to_string())?;
+    let lib = Library::at(dir.join("maquinas"));
+    let host = Host::detect(&lib);
+    let share = dir.join("pasta");
+    std::fs::create_dir_all(&share).map_err(|e| e.to_string())?;
+    std::fs::write(share.join("ola.txt"), "oi\n").map_err(|e| e.to_string())?;
+    let mut m = Machine::new("", "Ajustes");
+    m.cpus = 2;
+    m.memory_mb = 512;
+    m.disks[0].size_gb = 2;
+    m.cdrom = Some(iso.display().to_string());
+    m.boot_cd_first = true;
+    m.sound = false;
+    m.shared.push(crate::model::SharedFolder { path: share.display().to_string(), tag: "pasta".into(), read_only: false });
+    let m = lib.create(m)?;
+    let id = m.id.clone();
+    let r = settings_steps(&lib, &host, &id, iso).inspect_err(|e| println!("FAIL {e}"));
+    if qemu::is_running(&lib, &id) {
+        let _ = qemu::kill(&lib, &id);
+    }
+    r
+}
+
+/// Logs in on the live Alpine, starts the network and the guest agent (the live image forgets them at each boot).
+fn alpine_agent(lib: &Library, id: &str) -> Result<(), String> {
+    let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
+    wait_screen(&s, Duration::from_secs(60))?;
+    std::thread::sleep(Duration::from_secs(22));
+    let type_text = |t: &str| {
+        for c in t.chars() {
+            let (sym, ev, shift) = ascii_key(c);
+            if shift {
+                s.sender.key(0xffe1, 42, true);
+            }
+            s.sender.key(sym, ev, true);
+            s.sender.key(sym, ev, false);
+            if shift {
+                s.sender.key(0xffe1, 42, false);
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    };
+    // the boot may still be printing when we type: try a few times
+    for attempt in 0..3 {
+        type_text("root\n");
+        std::thread::sleep(Duration::from_secs(2));
+        type_text("ip link set eth0 up; udhcpc -i eth0 -q; printf \"https://dl-cdn.alpinelinux.org/alpine/latest-stable/main\\nhttps://dl-cdn.alpinelinux.org/alpine/latest-stable/community\\n\" > /etc/apk/repositories; apk update -q; apk add -q qemu-guest-agent; for p in /sys/class/virtio-ports/*; do [ \"$(cat $p/name)\" = org.qemu.guest_agent.0 ] && qemu-ga -d -m virtio-serial -p /dev/$(basename $p); done\n");
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            if crate::guest::available(lib, id) {
+                s.sender.close();
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let _ = qemu::screenshot(lib, id, &lib.root.join(format!("agente-{attempt}.png")));
+    }
+    Err("the guest agent did not come up".into())
+}
+
+fn guest(lib: &Library, id: &str, cmd: &str) -> Result<(i64, String), String> {
+    let mut g = crate::qmp::GuestAgent::connect(&qemu::run_paths(lib, id).qga, Duration::from_secs(5))?;
+    let (c, out, err) = g.run("/bin/sh", &["-c", cmd], Duration::from_secs(30))?;
+    Ok((c, format!("{out}{err}").trim().to_string()))
+}
+
+fn cmdline(lib: &Library, id: &str) -> String {
+    qemu::running_pid(lib, id)
+        .and_then(|p| std::fs::read(format!("/proc/{p}/cmdline")).ok())
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
+fn settings_steps(lib: &Library, host: &Host, id: &str, iso: &Path) -> Result<(), String> {
+    use crate::settings::{apply, pending, Effect, Setting as S};
+    let (now, next) = (Effect::Now, Effect::NextBoot);
+    let check = |name: &str, ok: bool, detail: String| step(name, if ok { Ok(detail) } else { Err(detail) });
+    step("start", qemu::start_or_resume(lib, &lib.load(id)?, host).map(|n| n.join("; ")))?;
+    step("guest agent", alpine_agent(lib, id).map(|_| String::new()))?;
+    // live: CD/DVD
+    check("CD/DVD eject applies now", apply(lib, host, id, S::Cdrom(None))? == now, String::new())?;
+    let blk = qemu::qmp(lib, id)?.execute("query-block", None)?;
+    let inserted = |b: &serde_json::Value| {
+        b.as_array().and_then(|a| {
+            a.iter().find(|d| d["qdev"].as_str().is_some_and(|x| x.contains("cd"))).map(|d| d["inserted"]["file"].as_str().unwrap_or("").to_string())
+        })
+    };
+    check("CD/DVD empty in QEMU", inserted(&blk).as_deref() == Some(""), format!("{:?}", inserted(&blk)))?;
+    apply(lib, host, id, S::Cdrom(Some(iso.display().to_string())))?;
+    apply(lib, host, id, S::BootCdFirst(true))?;
+    let blk = qemu::qmp(lib, id)?.execute("query-block", None)?;
+    check("CD/DVD back in QEMU", inserted(&blk).as_deref() == Some(&iso.display().to_string()), format!("{:?}", inserted(&blk)))?;
+    // live: clipboard channel
+    let has_vdagent = || {
+        qemu::qmp(lib, id)
+            .and_then(|mut q| q.execute("query-chardev", None))
+            .map(|v| v.as_array().is_some_and(|a| a.iter().any(|c| c["label"] == "vdagent0")))
+            .unwrap_or(false)
+    };
+    check("clipboard off applies now", apply(lib, host, id, S::Clipboard(false))? == now, String::new())?;
+    check("clipboard channel gone", !has_vdagent(), String::new())?;
+    apply(lib, host, id, S::Clipboard(true))?;
+    check("clipboard channel back", has_vdagent(), String::new())?;
+    // live: forwarded port
+    apply(lib, host, id, S::AddForward(crate::model::PortForward { proto: "tcp".into(), host: 22422, guest: 22, label: "SSH".into() }))?;
+    let un = qemu::monitor(lib, id, "info usernet")?;
+    check("port 22422 forwarded now", un.contains("22422"), String::new())?;
+    apply(lib, host, id, S::RemoveForward { proto: "tcp".into(), host: 22422 })?;
+    let un = qemu::monitor(lib, id, "info usernet")?;
+    check("port 22422 removed now", !un.contains("22422"), String::new())?;
+    // live: USB. Passing a device takes it away from this computer (a keyboard, a Wi-Fi adapter…), so a test only
+    // uses the one named in KALANGO_VIRTUALDESK_TESTE_USB=vendor:product, never the first it finds.
+    match std::env::var("KALANGO_VIRTUALDESK_TESTE_USB").ok().and_then(|v| v.split_once(':').map(|(a, b)| (a.to_string(), b.to_string()))) {
+        Some((vendor, product)) => {
+            apply(lib, host, id, S::Usb { vendor: vendor.clone(), product: product.clone(), name: String::new(), on: true })?;
+            let tree = qemu::monitor(lib, id, "info qtree")?;
+            check(
+                "USB device attached now",
+                tree.contains(&format!("vendorid = {}", u32::from_str_radix(&vendor, 16).unwrap_or(0)))
+                    || tree.contains(&format!("usb-{vendor}-{product}")),
+                String::new(),
+            )?;
+            apply(lib, host, id, S::Usb { vendor, product, name: String::new(), on: false })?;
+        }
+        None => step("USB device attached now", Ok("skipped: set KALANGO_VIRTUALDESK_TESTE_USB to a device that may leave this computer".into()))?,
+    }
+    // next boot: processors, memory, nested, read-only folder, sound and microphone
+    for s in [S::Cpus(3), S::MemoryMb(640), S::Nested(true), S::SharedReadOnly("pasta".into(), true), S::Sound(true), S::Microphone(true)] {
+        let what = format!("{s:?}");
+        check(&format!("{what} waits for the next start"), apply(lib, host, id, s)? == next, String::new())?;
+    }
+    let p = pending(lib, &lib.load(id)?);
+    check("pending changes listed", p.len() == 5, p.join(", "))?;
+    step("restart to apply", qemu::restart_with_new_settings(lib, &lib.load(id)?, host, Duration::from_secs(5)).map(|_| String::new()))?;
+    let n = qemu::qmp(lib, id)?.execute("query-cpus-fast", None)?.as_array().map(|a| a.len()).unwrap_or(0);
+    check("QEMU has 3 processors", n == 3, n.to_string())?;
+    let mem = qemu::qmp(lib, id)?.execute("query-memory-size-summary", None)?["base-memory"].as_u64().unwrap_or(0);
+    check("QEMU has 640 MB", mem == 640 << 20, mem.to_string())?;
+    let cl = cmdline(lib, id);
+    check("nested virtualization on", cl.contains("-cpu host ") && !cl.contains("-vmx"), String::new())?;
+    check("folder read only", cl.contains("mount_tag=pasta") && cl.contains("readonly=on"), String::new())?;
+    check("sound with microphone", cl.contains("hda-duplex"), String::new())?;
+    check("nothing pending after the restart", pending(lib, &lib.load(id)?).is_empty(), String::new())?;
+    step("guest agent", alpine_agent(lib, id).map(|_| String::new()))?;
+    let (_, nproc) = guest(lib, id, "nproc")?;
+    check("the guest sees 3 processors", nproc == "3", nproc)?;
+    let (_, memk) = guest(lib, id, "grep MemTotal /proc/meminfo | tr -s ' ' | cut -d' ' -f2")?;
+    let mk: u64 = memk.parse().unwrap_or(0);
+    check("the guest sees about 640 MB", mk > 500_000 && mk < 660_000, format!("{mk} kB"))?;
+    let (c, out) =
+        guest(lib, id, "mkdir -p /mnt/p && mount -t 9p -o trans=virtio pasta /mnt/p && cat /mnt/p/ola.txt && touch /mnt/p/novo; echo rc=$?")?;
+    check("the folder is read only inside", out.contains("oi") && out.contains("rc=1"), format!("{c}: {out}"))?;
+    let _ = guest(lib, id, "umount /mnt/p");
+    // next boot: BIOS and no network
+    apply(lib, host, id, S::Firmware(crate::model::Firmware::Bios))?;
+    apply(lib, host, id, S::Network(crate::model::NetworkMode::None))?;
+    step("restart to apply", qemu::restart_with_new_settings(lib, &lib.load(id)?, host, Duration::from_secs(5)).map(|_| String::new()))?;
+    let cl = cmdline(lib, id);
+    check("BIOS: no UEFI firmware", !cl.contains("pflash"), String::new())?;
+    check("no network card", cl.contains("-nic none"), String::new())?;
+    let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
+    step("boots with BIOS", wait_screen(&s, Duration::from_secs(60)))?;
+    s.sender.close();
+    // off: the disk grows, names are saved
+    qemu::kill(lib, id)?;
+    apply(lib, host, id, S::GrowDisk { index: 0, gb: 5 })?;
+    let m = lib.load(id)?;
+    let vs = crate::library::disk_info(&lib.disk_path(&m, &m.disks[0]))?.virtual_size;
+    check("the disk grew to 5 GB", vs == 5 << 30, vs.to_string())?;
+    apply(lib, host, id, S::Name("Ajustes renomeada".into()))?;
+    apply(lib, host, id, S::FullscreenOnStart(true))?;
+    let m = lib.load(id)?;
+    check("name and full screen saved", m.name == "Ajustes renomeada" && m.fullscreen_on_start, String::new())?;
+    println!("all settings checked");
+    Ok(())
+}
+
+/// `kalango-virtualdesk --testar-integrado <pasta> <imagem.iso>` (inside a Wayland session): a program of a real
+/// machine becomes a window of this desktop through waypipe over vsock. Checks the window with `niri msg windows`.
+pub fn integrated(dir: &Path, iso: &Path) -> Result<(), String> {
+    use crate::integrated as it;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let iso = &std::fs::canonicalize(iso).map_err(|e| e.to_string())?;
+    let lib = Library::at(dir.join("maquinas"));
+    let host = Host::detect(&lib);
+    let mut m = Machine::new("", "Integrado");
+    m.memory_mb = 768;
+    m.disks[0].size_gb = 2;
+    m.cdrom = Some(iso.display().to_string());
+    m.boot_cd_first = true;
+    let m = lib.create(m)?;
+    let id = m.id.clone();
+    let run = || -> Result<(), String> {
+        step("start", qemu::start_or_resume(&lib, &m, &host).map(|n| n.join("; ")))?;
+        step("guest agent", alpine_agent(&lib, &id).map(|_| String::new()))?;
+        step("vsock plugged", it::ensure_vsock(&lib, &id).map(|_| format!("cid {} port {}", it::cid(&id), it::port(&id))))?;
+        let g = it::guest_side(&lib, &id)?;
+        step("guest check", Ok(format!("{g:?}")))?;
+        if !g.waypipe {
+            let cmd = "apk add -q waypipe foot font-dejavu";
+            step("install waypipe in the machine", it::install_guest_waypipe(&lib, &id, cmd).map(|_| cmd.to_string()))?;
+        }
+        let g = it::guest_side(&lib, &id)?;
+        step("guest ready", if g.waypipe && g.vsock { Ok(format!("user {}", g.user)) } else { Err(format!("{g:?}")) })?;
+        let client = it::start_client(&id, "Integrado")?;
+        std::thread::sleep(Duration::from_millis(500));
+        step("program opened", it::open_program(&lib, &id, &g.user, "foot").map(|_| String::new()))?;
+        let niri = std::env::var("KALANGO_NIRI").unwrap_or_else(|_| "niri".into());
+        let t0 = Instant::now();
+        let mut found = String::new();
+        while t0.elapsed() < Duration::from_secs(30) {
+            let out = std::process::Command::new(&niri)
+                .args(["msg", "windows"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            if let Some(l) = out.lines().find(|l| l.contains("Title: \"Integrado · ")) {
+                found = l.trim().to_string();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        step("window on this desktop", if found.is_empty() { Err("no window with the machine's title".into()) } else { Ok(found) })?;
+        std::thread::sleep(Duration::from_secs(std::env::var("KVD_SEGURAR").ok().and_then(|v| v.parse().ok()).unwrap_or(2)));
+        drop(client);
+        println!("integrated mode works");
+        Ok(())
+    };
+    let r = run().inspect_err(|e| println!("FAIL {e}"));
+    if qemu::is_running(&lib, &id) {
+        let _ = qemu::kill(&lib, &id);
+    }
+    r
+}

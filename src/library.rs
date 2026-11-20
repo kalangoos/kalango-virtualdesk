@@ -294,6 +294,8 @@ pub struct Host {
     pub ovmf_secure_vars: Option<PathBuf>,
     pub swtpm: bool,
     pub free_bytes: u64,
+    /// /dev/vhost-vsock can be opened (integrated mode)
+    pub vsock: bool,
 }
 
 impl Host {
@@ -329,6 +331,7 @@ impl Host {
             ovmf_secure_vars: first(&["/usr/share/OVMF/OVMF_VARS_4M.ms.fd"]),
             swtpm,
             free_bytes,
+            vsock: std::fs::OpenOptions::new().read(true).write(true).open("/dev/vhost-vsock").is_ok(),
         }
     }
 }

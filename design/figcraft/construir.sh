@@ -16,4 +16,14 @@ python3 s06_apps.py 0 4270
 python3 s07_desempenho.py 2160 4270
 python3 s08_estados.py estados 4320 4270
 python3 s08_estados.py estreita 0 5670
+python3 s10_novos.py gpu 0 8470
+python3 s10_novos.py gpu_aprovacao 2160 8470
+python3 s10_novos.py integrado_desktop 4320 8470
+python3 s10_novos.py integrado_lancador 0 9870
+python3 s10_novos.py integrado_variantes 2160 9870
+python3 s10_novos.py agente_biblioteca 4320 9870
+python3 s10_novos.py agente_janela 0 11270
+python3 s10_novos.py agente_sugestoes 2160 11270
+python3 s10_novos.py mcp_aprovacao 4320 11270
+python3 s10_novos.py mcp_permissoes 0 12670
 python3 s09_claro.py

@@ -8,6 +8,7 @@
 pub mod apps;
 pub mod display;
 pub mod icons;
+pub mod integrado;
 pub mod library_page;
 pub mod perf_page;
 pub mod prefs;
@@ -120,6 +121,8 @@ pub struct Ui {
     /// the machine the settings page shows
     pub editing: RefCell<Option<String>>,
     pub vm_windows: RefCell<HashMap<String, gtk::Window>>,
+    /// machines in integrated mode
+    pub integrated: RefCell<HashMap<String, Rc<integrado::Session>>>,
     rail: RefCell<Vec<(String, gtk::Button)>>,
     page: RefCell<String>,
     layout: Cell<Layout>,
@@ -783,6 +786,7 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         selected: RefCell::new(None),
         editing: RefCell::new(None),
         vm_windows: RefCell::new(HashMap::new()),
+        integrated: RefCell::new(HashMap::new()),
         rail: RefCell::new(vec![]),
         page: RefCell::new(String::new()),
         layout: Cell::new(layout_for(w)),

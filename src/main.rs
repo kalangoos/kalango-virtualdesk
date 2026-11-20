@@ -5,6 +5,7 @@ mod catalog;
 mod guest;
 mod gui;
 mod i18n;
+mod integrated;
 mod library;
 mod model;
 mod oslogo;
@@ -12,10 +13,31 @@ mod perf;
 mod qemu;
 mod qmp;
 mod selftest;
+mod settings;
 mod vnc;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--testar-integrado") {
+        let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --testar-integrado <pasta> <imagem.iso>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::integrated(std::path::Path::new(dir), std::path::Path::new(iso)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
+    if args.get(1).map(String::as_str) == Some("--testar-ajustes") {
+        let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --testar-ajustes <pasta> <imagem.iso>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::settings(std::path::Path::new(dir), std::path::Path::new(iso)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     if args.get(1).map(String::as_str) == Some("--selftest") {
         let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
             eprintln!("uso: kalango-virtualdesk --selftest <pasta> <imagem.iso>");

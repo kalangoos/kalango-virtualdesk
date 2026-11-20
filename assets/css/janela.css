@@ -29,3 +29,7 @@ button.ka-item-menu { padding: 6px 10px; border-radius: 6px; }
 button.ka-item-menu:hover { background: @k_raised; }
 .ka-popover-dispositivos { padding: 8px 6px; }
 .ka-linha-dispositivo { padding: 6px 0; }
+.ka-folha-integrado { background: @k_sunken; border: 1px solid @k_border; border-radius: 8px; padding: 20px; }
+.ka-linha-app { padding: 6px 8px; border-radius: 6px; }
+.ka-linha-app:hover { background: alpha(@k_accent, 0.08); }
+.ka-pilula { background: @k_raised; padding: 8px 10px; }

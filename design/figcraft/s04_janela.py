@@ -7,6 +7,9 @@ WHICH, X, Y = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 WX, WY, WW, WH = 110, 44, 1700, 962
 
 
+EXTRA_TOOL = None
+
+
 def vm_window(title, paused=False):
     fr, win = desktop(X, Y, title)
     cmd("node.set", {"ids": [win], "x": WX, "y": WY, "width": WW, "height": WH, "name": "Janela · Laboratório KalangoOS 0.3"})
@@ -25,7 +28,10 @@ def vm_window(title, paused=False):
     x = 4
     btns = [("play" if paused else "pause", "Continuar" if paused else "Pausar", "accent_fg" if paused else "text", "accent" if paused else None, False),
             ("snapshot", "Snapshot", "text", None, False), ("usb", "Dispositivos", "text", None if paused else "control", True),
-            ("folder", "Pastas", "text", None, False), ("clip", "Área de transferência", "accent_text", "accent", False)]
+            ("folder", "Pastas", "text", None, False)]
+    if EXTRA_TOOL:
+        btns.append(EXTRA_TOOL)
+    btns.append(("clip", "Área de transferência", "accent_text", "accent", False))
     ids = {}
     for g, lab, col, fill, chev in btns:
         b, w = tool_button(group, x, 3, g, lab, col, fill=fill, alpha=0.16 if fill == "accent" and not paused or (fill == "accent" and lab != "Continuar") else 1.0, chevron=chev)
@@ -157,4 +163,5 @@ def paused():
     print(fr, export(fr, "07-janela-maquina-pausada-snapshots"))
 
 
-{"rodando": running, "pausada": paused}[WHICH]()
+if __name__ == "__main__":
+    {"rodando": running, "pausada": paused}[WHICH]()

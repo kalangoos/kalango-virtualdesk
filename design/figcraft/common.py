@@ -177,3 +177,12 @@ def logo(parent, os_id, x, y, size, radius=None):
     src = IMG + ("/kalangoos.png" if os_id == "kalangoos" else f"/logos/{os_id}.png")
     cmd("image.place", {"path": src, "target": img, "mode": "fit"})
     return t
+
+
+WHEN = {"agora": ("na hora", "teal"), "religar": ("ao religar", "gold"), "nao": ("indisponível", "muted")}
+
+
+def when_chip(parent, x, y, kind, extra=""):
+    """How a setting takes effect: 'na hora' (live), 'ao religar' (next boot) or 'indisponível' (with the reason)."""
+    t, col = WHEN[kind]
+    return chip(parent, x, y, t + (f" · {extra}" if extra else ""), col, 0.16 if col != "muted" else 0.08)

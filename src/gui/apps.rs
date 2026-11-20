@@ -34,8 +34,9 @@ pub fn launcher_path(machine: &str, app: &str) -> PathBuf {
 /// The launcher's text (pure, tested).
 pub fn launcher_text(exe: &str, machine_id: &str, machine_name: &str, app: &GuestApp) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName={}\nComment={}\nExec={} --abrir-app {} {}\nIcon=os.kalango.VirtualDesk\nTerminal=false\nCategories=Utility;\nX-Kalango-Maquina={}\n",
+        "[Desktop Entry]\nType=Application\nName={} ({})\nComment={}\nExec={} --abrir-app {} {}\nIcon=os.kalango.VirtualDesk\nTerminal=false\nCategories=Utility;\nX-Kalango-Maquina={}\n",
         app.name,
+        machine_name,
         trf("In the machine {n}", &[("n", machine_name.to_string())]),
         exe,
         machine_id,
@@ -76,23 +77,45 @@ pub fn launch(ui: &Rc<Ui>, id: &str, app_id: &str) {
     if ui.state(id) == RunState::Off {
         ui.start(id, false);
     }
-    let (lib, idc, app) = (ui.lib.clone(), id.to_string(), app_id.to_string());
+    let windows = ui.machine(id).is_some_and(|m| m.os.to_lowercase().contains("windows"));
+    let (lib, idc) = (ui.lib.clone(), id.to_string());
     let u = ui.clone();
     background(
-        move || -> Result<(), String> {
+        move || -> Result<Option<crate::integrated::GuestSide>, String> {
             // the agent comes up with the guest's system
             for _ in 0..120 {
                 if crate::guest::available(&lib, &idc) {
-                    return crate::guest::launch_app(&lib, &idc, &app);
+                    // as a window of this desktop when the integrated mode can work; else inside the machine
+                    if crate::integrated::unavailable(&lib, &idc, windows).is_none() {
+                        if let Ok(g) = crate::integrated::guest_side(&lib, &idc) {
+                            if g.waypipe && g.vsock {
+                                return Ok(Some(g));
+                            }
+                        }
+                    }
+                    return Ok(None);
                 }
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
-            Err::<(), String>(tr("The machine's guest agent did not answer (is qemu-guest-agent installed in it?).").to_string())
+            Err(tr("The machine's guest agent did not answer (is qemu-guest-agent installed in it?).").to_string())
         },
         {
-            let id = id.to_string();
-            move |r: Result<(), String>| match r {
-                Ok(()) => super::vmwin::open(&u, &id),
+            let (id, app) = (id.to_string(), app_id.to_string());
+            move |r: Result<Option<crate::integrated::GuestSide>, String>| match r {
+                Ok(Some(g)) => {
+                    super::integrado::enter(&u, &id, &g.user);
+                    super::integrado::open_app(&u, &id, &app);
+                }
+                Ok(None) => {
+                    let (lib, id2, app2, u2) = (u.lib.clone(), id.clone(), app.clone(), u.clone());
+                    background(
+                        move || crate::guest::launch_app(&lib, &id2, &app2),
+                        move |r: Result<(), String>| match r {
+                            Ok(()) => super::vmwin::open(&u2, &id),
+                            Err(e) => u2.toast(&e, None),
+                        },
+                    );
+                }
                 Err(e) => u.toast(&e, None),
             }
         },
@@ -284,7 +307,7 @@ mod tests {
         let a = crate::model::GuestApp { id: "org.x.Editor".into(), name: "Editor".into(), pinned: true };
         let t = super::launcher_text("/usr/bin/kalango-virtualdesk", "lab", "Lab", &a);
         assert!(t.contains("Exec=/usr/bin/kalango-virtualdesk --abrir-app lab org.x.Editor"));
-        assert!(t.contains("Name=Editor\n"));
+        assert!(t.contains("Name=Editor (Lab)\n"));
         assert!(super::launcher_path("lab", "a b/c").to_string_lossy().ends_with("os.kalango.VirtualDesk.lab.a_b_c.desktop"));
     }
 }
