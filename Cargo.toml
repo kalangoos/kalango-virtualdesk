@@ -1,0 +1,27 @@
+[package]
+name = "kalango-virtualdesk"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Kalango VirtualDesk: máquinas virtuais no KalangoOS, sobre QEMU/KVM"
+repository = "https://github.com/kalangoos/kalango-virtualdesk"
+publish = false
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
+# the Design System's springs (rápida, suave, elástica, lenta) and the widget that animates them, shared with KalangoOS
+kalango-movimento = { git = "https://github.com/kalangoos/kalangoos", rev = "cd9ad9d4368605f7f302c3927138454f93bb6637" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+# the VNC extended clipboard carries zlib streams
+flate2 = "1"
+
+# the display client copies frames every few milliseconds: even the everyday build is optimised
+[profile.dev]
+opt-level = 2
+debug = 1
+
+# a project of its own: built inside another repository's folder (the KalangoOS release puts it under apps/), cargo
+# would otherwise take that repository's workspace for its own
+[workspace]

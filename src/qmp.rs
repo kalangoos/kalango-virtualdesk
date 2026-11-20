@@ -1,0 +1,205 @@
+//! A small QMP client (QEMU's JSON control protocol) over the machine's Unix socket, and the same line protocol for
+//! the guest agent (qemu-guest-agent) socket.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+pub struct Qmp {
+    w: UnixStream,
+    r: BufReader<UnixStream>,
+    /// Events seen while waiting for answers (SHUTDOWN, STOP, RESUME, JOB_STATUS_CHANGE…).
+    pub events: Vec<Value>,
+}
+
+impl Qmp {
+    /// Connects, reads the greeting and enters command mode.
+    pub fn connect(path: &Path) -> Result<Qmp, String> {
+        let s = UnixStream::connect(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        let w = s.try_clone().map_err(|e| e.to_string())?;
+        let mut q = Qmp { w, r: BufReader::new(s), events: vec![] };
+        let greet = q.read()?;
+        if greet.get("QMP").is_none() {
+            return Err(format!("unexpected QMP greeting: {greet}"));
+        }
+        q.execute("qmp_capabilities", None)?;
+        Ok(q)
+    }
+
+    fn read(&mut self) -> Result<Value, String> {
+        let mut line = String::new();
+        let n = self.r.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("QMP closed".into());
+        }
+        serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))
+    }
+
+    /// Runs a command; its `return` value, or the error QEMU gave (its own words).
+    pub fn execute(&mut self, cmd: &str, args: Option<Value>) -> Result<Value, String> {
+        let mut msg = json!({ "execute": cmd });
+        if let Some(a) = args {
+            msg["arguments"] = a;
+        }
+        let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+        b.push(b'\n');
+        self.w.write_all(&b).map_err(|e| e.to_string())?;
+        loop {
+            let v = self.read()?;
+            if v.get("event").is_some() {
+                self.events.push(v);
+                continue;
+            }
+            if let Some(r) = v.get("return") {
+                return Ok(r.clone());
+            }
+            if let Some(e) = v.get("error") {
+                return Err(e["desc"].as_str().unwrap_or("QMP error").to_string());
+            }
+        }
+    }
+
+    pub fn set_timeout(&self, d: Duration) {
+        let _ = self.r.get_ref().set_read_timeout(Some(d));
+    }
+
+    /// "running", "paused", "shutdown", "inmigrate", "restore-vm"…
+    pub fn status(&mut self) -> Result<String, String> {
+        Ok(self.execute("query-status", None)?["status"].as_str().unwrap_or("").to_string())
+    }
+
+    /// Waits for a background job (snapshot-save/load/delete) to finish; its error if it failed.
+    pub fn wait_job(&mut self, id: &str, timeout: Duration) -> Result<(), String> {
+        let start = std::time::Instant::now();
+        loop {
+            let jobs = self.execute("query-jobs", None)?;
+            let job = jobs.as_array().and_then(|a| a.iter().find(|j| j["id"] == id)).cloned();
+            match job {
+                None => return Ok(()),
+                Some(j) => {
+                    let st = j["status"].as_str().unwrap_or("");
+                    if st == "concluded" || st == "null" {
+                        let err = j.get("error").and_then(|e| e.as_str()).map(String::from);
+                        let _ = self.execute("job-dismiss", Some(json!({ "id": id })));
+                        return match err {
+                            Some(e) => Err(e),
+                            None => Ok(()),
+                        };
+                    }
+                }
+            }
+            if start.elapsed() > timeout {
+                return Err("the job did not finish in time".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// The guest agent (qemu-guest-agent inside the machine). It answers only when the agent is installed and running.
+pub struct GuestAgent {
+    w: UnixStream,
+    r: BufReader<UnixStream>,
+}
+
+impl GuestAgent {
+    pub fn connect(path: &Path, timeout: Duration) -> Result<GuestAgent, String> {
+        let s = UnixStream::connect(path).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(timeout)).ok();
+        let w = s.try_clone().map_err(|e| e.to_string())?;
+        let mut g = GuestAgent { w, r: BufReader::new(s) };
+        // guest-sync drops whatever an earlier client left half-read
+        let id = (crate::model::now() % 1_000_000) as i64 + 7;
+        let v = g.execute("guest-sync", Some(json!({ "id": id })))?;
+        if v.as_i64() != Some(id) {
+            return Err("the guest agent did not answer".into());
+        }
+        Ok(g)
+    }
+
+    pub fn execute(&mut self, cmd: &str, args: Option<Value>) -> Result<Value, String> {
+        let mut msg = json!({ "execute": cmd });
+        if let Some(a) = args {
+            msg["arguments"] = a;
+        }
+        let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+        b.push(b'\n');
+        self.w.write_all(&b).map_err(|e| e.to_string())?;
+        loop {
+            let mut line = String::new();
+            let n = self.r.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("the guest agent closed".into());
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line.trim_start_matches('\u{ff}')) else { continue };
+            if let Some(r) = v.get("return") {
+                return Ok(r.clone());
+            }
+            if let Some(e) = v.get("error") {
+                return Err(e["desc"].as_str().unwrap_or("guest agent error").to_string());
+            }
+        }
+    }
+
+    /// Runs a program in the guest and waits for it (up to `timeout`): (exit code, stdout, stderr).
+    pub fn run(&mut self, path: &str, args: &[&str], timeout: Duration) -> Result<(i64, String, String), String> {
+        let r = self.execute("guest-exec", Some(json!({ "path": path, "arg": args, "capture-output": true })))?;
+        let pid = r["pid"].as_i64().ok_or("no pid")?;
+        let start = std::time::Instant::now();
+        loop {
+            let s = self.execute("guest-exec-status", Some(json!({ "pid": pid })))?;
+            if s["exited"].as_bool() == Some(true) {
+                let dec = |k: &str| s[k].as_str().map(b64_decode).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+                return Ok((s["exitcode"].as_i64().unwrap_or(-1), dec("out-data"), dec("err-data")));
+            }
+            if start.elapsed() > timeout {
+                return Err("the program in the machine did not finish in time".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Starts a program in the guest without waiting.
+    pub fn spawn(&mut self, path: &str, args: &[&str]) -> Result<(), String> {
+        self.execute("guest-exec", Some(json!({ "path": path, "arg": args, "capture-output": false }))).map(|_| ())
+    }
+}
+
+pub fn b64_decode(s: &str) -> Vec<u8> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 26,
+            b'0'..=b'9' => (c - b'0') as u32 + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    };
+    let mut out = vec![];
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &c in s.as_bytes() {
+        let Some(v) = val(c) else { continue };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64() {
+        assert_eq!(super::b64_decode("aGVsbG8gbXVuZG8="), b"hello mundo");
+        assert_eq!(super::b64_decode("YQ=="), b"a");
+    }
+}

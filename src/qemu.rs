@@ -1,0 +1,698 @@
+//! Running a machine: the QEMU command line (a pure function, tested), starting the process in the background
+//! (`-daemonize`, so machines keep running when the window closes), and the controls over QMP — pause, continue,
+//! shut down, reset, turn off, USB and CD/DVD while running, snapshots, saved state.
+
+use crate::i18n::{tr, trf};
+use crate::library::{Host, Library, QEMU, QEMU_IMG};
+use crate::model::{Firmware, Machine, NetworkMode};
+use crate::qmp::Qmp;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+/// The tag of the state kept by "Save state and close".
+pub const SAVED_STATE_TAG: &str = "kvd-estado-salvo";
+
+pub struct RunPaths {
+    pub dir: PathBuf,
+    pub qmp: PathBuf,
+    pub vnc: PathBuf,
+    pub qga: PathBuf,
+    pub pid: PathBuf,
+}
+
+pub fn run_paths(lib: &Library, id: &str) -> RunPaths {
+    let dir = lib.run_dir(id);
+    RunPaths { qmp: dir.join("qmp.sock"), vnc: dir.join("vnc.sock"), qga: dir.join("qga.sock"), pid: dir.join("qemu.pid"), dir }
+}
+
+/// What to do at start besides the machine's own settings.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StartOptions {
+    /// Start frozen (`-S`): used to load a saved state or a snapshot with memory before running.
+    pub paused: bool,
+}
+
+/// Which audio server the host has: PipeWire/PulseAudio (through its pulse socket) or none.
+pub fn host_audio() -> &'static str {
+    let rt = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    if std::env::var_os("PULSE_SERVER").is_some() || rt.is_some_and(|r| r.join("pulse/native").exists()) {
+        "pa"
+    } else {
+        "none"
+    }
+}
+
+/// The QEMU arguments for a machine (without the program name). Pure: everything it needs comes in.
+pub fn command_line(
+    m: &Machine,
+    lib: &Library,
+    host: &Host,
+    paths: &RunPaths,
+    opts: StartOptions,
+    usb_present: &[(String, String)],
+    audio: &str,
+) -> Vec<String> {
+    let mut a: Vec<String> = vec![];
+    let mut push = |v: &[&str]| a.extend(v.iter().map(|s| s.to_string()));
+    let dir = lib.dir(&m.id);
+    let name = m.name.replace(',', ",,");
+    push(&["-name", &format!("{name},process=kvd-{}", m.id)]);
+    let secure = m.firmware == Firmware::UefiSecureBoot && host.ovmf_secure_code.is_some();
+    push(&["-machine", if secure { "q35,smm=on,vmport=off" } else { "q35,vmport=off" }]);
+    if host.kvm {
+        push(&["-accel", "kvm", "-cpu", if m.nested { "host" } else { "host,-vmx,-svm" }]);
+    } else {
+        push(&["-accel", "tcg", "-cpu", "max"]);
+    }
+    push(&["-smp", &m.cpus.max(1).to_string(), "-m", &format!("{}M", m.memory_mb.max(crate::model::MIN_MEMORY_MB))]);
+    // firmware
+    if m.firmware != Firmware::Bios {
+        let code = if secure { host.ovmf_secure_code.as_ref() } else { host.ovmf_code.as_ref() };
+        if let Some(code) = code {
+            if secure {
+                push(&["-global", "driver=cfi.pflash01,property=secure,value=on"]);
+            }
+            push(&["-drive", &format!("if=pflash,format=raw,unit=0,readonly=on,file={}", qarg(code))]);
+            let vars = dir.join(if secure { "efivars-secure.fd" } else { "efivars.fd" });
+            push(&["-drive", &format!("if=pflash,format=raw,unit=1,file={}", qarg(&vars))]);
+        }
+    }
+    // disks: named block nodes (disk0, disk1…) so snapshots can say which ones carry the state
+    let cd_first = m.boot_cd_first && m.cdrom.is_some();
+    for (i, d) in m.disks.iter().enumerate() {
+        let p = lib.disk_path(m, d);
+        push(&["-blockdev", &format!("driver=file,filename={},node-name=disk{i}-file,discard=unmap", qarg(&p))]);
+        push(&["-blockdev", &format!("driver={},file=disk{i}-file,node-name=disk{i},discard=unmap", d.format)]);
+        let boot = if i == 0 {
+            if cd_first {
+                ",bootindex=2"
+            } else {
+                ",bootindex=1"
+            }
+        } else {
+            ""
+        };
+        push(&["-device", &format!("virtio-blk-pci,drive=disk{i},id=vd{i}{boot}")]);
+    }
+    // the CD/DVD drive is always there, so an image can go in and out while the machine runs
+    let mut cd = String::from("if=none,id=cd0,media=cdrom,readonly=on");
+    if let Some(iso) = m.cdrom.as_ref().filter(|p| Path::new(p).exists()) {
+        cd.push_str(&format!(",file={}", qarg(Path::new(iso))));
+    }
+    push(&["-drive", &cd]);
+    push(&["-device", &format!("ide-cd,drive=cd0,bus=ide.1,id=cd{}", if cd_first { ",bootindex=1" } else { ",bootindex=3" })]);
+    // network
+    match m.network {
+        NetworkMode::Nat => {
+            let mut nic = String::from("user,id=net0,model=virtio-net-pci");
+            for f in &m.forwards {
+                nic.push_str(&format!(",hostfwd={}::{}-:{}", if f.proto == "udp" { "udp" } else { "tcp" }, f.host, f.guest));
+            }
+            push(&["-nic", &nic]);
+        }
+        NetworkMode::None => push(&["-nic", "none"]),
+    }
+    // USB: the tablet gives an absolute pointer (the mouse goes where the window says, no capture needed)
+    push(&["-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0"]);
+    for (v, p) in usb_present {
+        push(&["-device", &format!("usb-host,bus=xhci.0,vendorid=0x{v},productid=0x{p},id=usb-{v}-{p}")]);
+    }
+    // display: served by VNC on a Unix socket only this user can open; the app draws it
+    push(&["-vga", "none", "-device", "virtio-vga", "-display", "none", "-vnc", &format!("unix:{}", paths.vnc.display())]);
+    // guest channels: the agent and the clipboard
+    push(&["-device", "virtio-serial-pci,id=vser"]);
+    push(&[
+        "-chardev",
+        &format!("socket,id=qga0,path={},server=on,wait=off", qarg(&paths.qga)),
+        "-device",
+        "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0",
+    ]);
+    if m.clipboard {
+        push(&[
+            "-chardev",
+            "qemu-vdagent,id=vdagent0,clipboard=on,mouse=off",
+            "-device",
+            "virtserialport,chardev=vdagent0,name=com.redhat.spice.0,id=vdport0",
+        ]);
+    }
+    // shared folders
+    for (i, s) in m.shared.iter().enumerate() {
+        if Path::new(&s.path).is_dir() && crate::model::valid_tag(&s.tag) {
+            push(&[
+                "-virtfs",
+                &format!(
+                    "local,path={},mount_tag={},security_model=none,id=fs{i}{}",
+                    qarg(Path::new(&s.path)),
+                    s.tag,
+                    if s.read_only { ",readonly=on" } else { "" }
+                ),
+            ]);
+        }
+    }
+    // sound
+    if m.sound && audio != "none" {
+        push(&[
+            "-audiodev",
+            &format!("{audio},id=snd0"),
+            "-device",
+            "intel-hda",
+            "-device",
+            if m.microphone { "hda-duplex,audiodev=snd0" } else { "hda-output,audiodev=snd0" },
+        ]);
+    }
+    push(&["-device", "virtio-balloon-pci", "-object", "rng-random,filename=/dev/urandom,id=rng0", "-device", "virtio-rng-pci,rng=rng0"]);
+    push(&["-qmp", &format!("unix:{},server=on,wait=off", paths.qmp.display())]);
+    push(&["-rtc", "base=utc", "-boot", "menu=off"]);
+    if opts.paused {
+        push(&["-S"]);
+    }
+    push(&["-daemonize", "-pidfile", &paths.pid.display().to_string()]);
+    a
+}
+
+/// Commas in a path must be doubled inside a QEMU option.
+fn qarg(p: &Path) -> String {
+    p.display().to_string().replace(',', ",,")
+}
+
+/// The USB devices of this computer: (vendor, product, name, bus path in /dev, can this user open it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostUsb {
+    pub vendor: String,
+    pub product: String,
+    pub name: String,
+    pub dev: PathBuf,
+    pub writable: bool,
+    /// USB hubs and the host controllers are not offered
+    pub hub: bool,
+}
+
+pub fn host_usb() -> Vec<HostUsb> {
+    let mut out = vec![];
+    let Ok(rd) = std::fs::read_dir("/sys/bus/usb/devices") else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        let read = |f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string()).unwrap_or_default();
+        let (vendor, product) = (read("idVendor"), read("idProduct"));
+        if vendor.is_empty() {
+            continue;
+        }
+        let (bus, devnum) = (read("busnum"), read("devnum"));
+        let dev = PathBuf::from(format!("/dev/bus/usb/{:0>3}/{:0>3}", bus, devnum));
+        let name = [read("manufacturer"), read("product")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        let writable = std::fs::OpenOptions::new().write(true).open(&dev).is_ok();
+        let hub = read("bDeviceClass") == "09";
+        out.push(HostUsb { vendor, product, name: if name.is_empty() { tr("USB device").to_string() } else { name }, dev, writable, hub });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.dedup_by(|a, b| a.vendor == b.vendor && a.product == b.product);
+    out
+}
+
+/// The process of a running machine (from its pid file, checked against /proc so a reused pid never counts).
+pub fn running_pid(lib: &Library, id: &str) -> Option<i32> {
+    let p = run_paths(lib, id);
+    let pid: i32 = std::fs::read_to_string(&p.pid).ok()?.trim().parse().ok()?;
+    let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let needle = p.qmp.display().to_string();
+    if String::from_utf8_lossy(&cmd).contains(&needle) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+pub fn is_running(lib: &Library, id: &str) -> bool {
+    running_pid(lib, id).is_some()
+}
+
+pub fn qmp(lib: &Library, id: &str) -> Result<Qmp, String> {
+    Qmp::connect(&run_paths(lib, id).qmp)
+}
+
+/// What happened at start that the person should know (devices left out and why).
+pub type Notices = Vec<String>;
+
+/// Starts a machine in the background. Returns the notices (USB devices that could not be shared…) or QEMU's
+/// own error.
+pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Result<Notices, String> {
+    if is_running(lib, &m.id) {
+        return Ok(vec![]);
+    }
+    if host.qemu.is_none() {
+        return Err(tr("QEMU is not installed on this computer (package qemu-system-x86).").into());
+    }
+    let paths = run_paths(lib, &m.id);
+    std::fs::create_dir_all(&paths.dir).map_err(|e| e.to_string())?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o700));
+    for s in [&paths.qmp, &paths.vnc, &paths.qga, &paths.pid] {
+        let _ = std::fs::remove_file(s);
+    }
+    // UEFI variables: each machine has its own copy of the template
+    let dir = lib.dir(&m.id);
+    let secure = m.firmware == Firmware::UefiSecureBoot && host.ovmf_secure_code.is_some();
+    if m.firmware != Firmware::Bios {
+        let (vars, tpl) =
+            if secure { (dir.join("efivars-secure.fd"), host.ovmf_secure_vars.clone()) } else { (dir.join("efivars.fd"), host.ovmf_vars.clone()) };
+        if !vars.exists() {
+            match tpl {
+                Some(t) => {
+                    std::fs::copy(&t, &vars).map_err(|e| e.to_string())?;
+                }
+                None => return Err(tr("UEFI firmware (package ovmf) is not installed. Choose BIOS in the machine's settings or install it.").into()),
+            }
+        }
+    }
+    let mut notices = vec![];
+    if !host.kvm {
+        notices.push(tr("Without access to KVM the machine runs emulated and slow.").to_string());
+    }
+    // USB devices chosen for this machine: only the ones plugged in and that this user can open
+    let present = host_usb();
+    let mut usb = vec![];
+    for u in &m.usb {
+        match present.iter().find(|h| h.vendor == u.vendor && h.product == u.product) {
+            Some(h) if h.writable => usb.push((u.vendor.clone(), u.product.clone())),
+            Some(h) => notices.push(trf("{d}: no permission to share it (see USB in the settings).", &[("d", h.name.clone())])),
+            None => {}
+        }
+    }
+    for s in &m.shared {
+        if !Path::new(&s.path).is_dir() {
+            notices.push(trf("Shared folder {p} does not exist and was left out.", &[("p", s.path.clone())]));
+        }
+    }
+    let args = command_line(m, lib, host, &paths, opts, &usb, host_audio());
+    let out = Command::new(QEMU).args(&args).output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(explain(&err));
+    }
+    // the socket appears right away with -daemonize; wait a moment for it
+    for _ in 0..50 {
+        if paths.qmp.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(notices)
+}
+
+/// QEMU's error in words people understand, followed by QEMU's own line.
+pub fn explain(err: &str) -> String {
+    let first = err.lines().rfind(|l| !l.trim().is_empty()).unwrap_or(err).trim();
+    let first = first.trim_start_matches("qemu-system-x86_64: ");
+    let why = if err.contains("Could not set up host forwarding rule") {
+        tr("A forwarded port is already in use on this computer.")
+    } else if err.contains("Permission denied") && err.contains("kvm") {
+        tr("No permission to use KVM.")
+    } else if err.contains("Failed to get \"write\" lock") || err.contains("Failed to get shared \"write\" lock") {
+        tr("The disk is in use by another program (another copy of this machine is running?).")
+    } else if err.contains("cannot set up guest memory") || err.contains("Cannot allocate memory") {
+        tr("There is not enough free memory for this machine.")
+    } else if err.contains("No such file or directory") {
+        tr("A file of the machine is missing.")
+    } else {
+        tr("QEMU refused to start the machine.")
+    };
+    format!("{why} ({first})")
+}
+
+pub fn pause(lib: &Library, id: &str) -> Result<(), String> {
+    qmp(lib, id)?.execute("stop", None).map(|_| ())
+}
+
+pub fn resume(lib: &Library, id: &str) -> Result<(), String> {
+    qmp(lib, id)?.execute("cont", None).map(|_| ())
+}
+
+/// Asks the guest to shut down (like pressing the power button).
+pub fn shutdown(lib: &Library, id: &str) -> Result<(), String> {
+    qmp(lib, id)?.execute("system_powerdown", None).map(|_| ())
+}
+
+pub fn reset(lib: &Library, id: &str) -> Result<(), String> {
+    qmp(lib, id)?.execute("system_reset", None).map(|_| ())
+}
+
+/// Turns the machine off at once (like pulling the plug), and waits for the process to go.
+pub fn kill(lib: &Library, id: &str) -> Result<(), String> {
+    let pid = running_pid(lib, id);
+    let r = qmp(lib, id).and_then(|mut q| q.execute("quit", None).map(|_| ()));
+    if let Some(pid) = pid {
+        for i in 0..100 {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                break;
+            }
+            if i == 60 {
+                // QMP did not get through: end it the hard way (only this exact pid, checked above)
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if is_running(lib, id) {
+        r.and(Err(tr("The machine did not turn off.").into()))
+    } else {
+        Ok(())
+    }
+}
+
+/// The run state as QEMU says: "running", "paused", "shutdown"… or None when the machine is off.
+pub fn state(lib: &Library, id: &str) -> Option<String> {
+    if !is_running(lib, id) {
+        return None;
+    }
+    let mut q = qmp(lib, id).ok()?;
+    q.set_timeout(Duration::from_secs(2));
+    q.status().ok()
+}
+
+/// Puts an image in the CD/DVD drive (or empties it) while the machine runs.
+pub fn change_cd(lib: &Library, id: &str, iso: Option<&Path>) -> Result<(), String> {
+    let mut q = qmp(lib, id)?;
+    match iso {
+        Some(p) => q
+            .execute(
+                "blockdev-change-medium",
+                Some(json!({ "id": "cd0", "filename": p.display().to_string(), "format": "raw", "read-only-mode": "read-only" })),
+            )
+            .map(|_| ()),
+        None => q.execute("eject", Some(json!({ "id": "cd0", "force": true }))).map(|_| ()),
+    }
+}
+
+/// Connects or disconnects a USB device of this computer to the running machine.
+pub fn usb_attach(lib: &Library, id: &str, vendor: &str, product: &str, on: bool) -> Result<(), String> {
+    let mut q = qmp(lib, id)?;
+    let dev = format!("usb-{vendor}-{product}");
+    if on {
+        q.execute(
+            "device_add",
+            Some(json!({ "driver": "usb-host", "bus": "xhci.0", "vendorid": format!("0x{vendor}"), "productid": format!("0x{product}"), "id": dev })),
+        )
+        .map(|_| ())
+    } else {
+        q.execute("device_del", Some(json!({ "id": dev }))).map(|_| ())
+    }
+}
+
+/// Saves a picture of the machine's screen (PNG).
+pub fn screenshot(lib: &Library, id: &str, to: &Path) -> Result<(), String> {
+    if let Some(p) = to.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    qmp(lib, id)?.execute("screendump", Some(json!({ "filename": to.display().to_string(), "format": "png" }))).map(|_| ())
+}
+
+/// Snapshot errors in words people understand.
+pub fn explain_snapshot(e: String) -> String {
+    if e.contains("Migration is disabled") && e.contains("VirtFS") {
+        tr("A shared folder is mounted in the machine: unmount it there (or turn the machine off) to keep its memory.").to_string()
+    } else if e.contains("does not support snapshots") || e.contains("doesn't support") {
+        tr("A disk of this machine cannot hold snapshots (only qcow2 disks can).").to_string()
+    } else {
+        e
+    }
+}
+
+/// QEMU 8 cannot save the clipboard channel's state (its chardev blocks migration, and snapshots with memory are
+/// migrations into the disk). So the channel is unplugged for the save or load and plugged back after; the guest's
+/// vdagent reconnects by itself.
+fn vdagent_off(q: &mut Qmp, m: &Machine) -> bool {
+    if !m.clipboard {
+        return false;
+    }
+    let del = q.execute("device_del", Some(json!({ "id": "vdport0" })));
+    // the port goes at once, but its chardev is released a moment later
+    let mut last = Err(String::new());
+    for _ in 0..60 {
+        last = q.execute("chardev-remove", Some(json!({ "id": "vdagent0" })));
+        match &last {
+            Ok(_) => break,
+            Err(e) if e.contains("not found") => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    if std::env::var_os("KVD_DEBUG").is_some() {
+        eprintln!("vdagent_off: del {del:?} remove {last:?}");
+    }
+    true
+}
+
+fn vdagent_on(q: &mut Qmp) {
+    let a = q.execute(
+        "chardev-add",
+        Some(json!({ "id": "vdagent0", "backend": { "type": "qemu-vdagent", "data": { "clipboard": true, "mouse": false } } })),
+    );
+    let b = q.execute(
+        "device_add",
+        Some(json!({ "driver": "virtserialport", "chardev": "vdagent0", "name": "com.redhat.spice.0", "id": "vdport0", "bus": "vser.0" })),
+    );
+    if std::env::var_os("KVD_DEBUG").is_some() {
+        eprintln!("vdagent_on: add {a:?} device {b:?}");
+    }
+}
+
+fn disk_nodes(m: &Machine) -> Vec<String> {
+    (0..m.disks.len()).map(|i| format!("disk{i}")).collect()
+}
+
+/// Takes a snapshot: with the machine running, memory and devices too (it comes back running where it was);
+/// stopped, the disks only.
+pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, String> {
+    if m.disks.is_empty() {
+        return Err(tr("The machine has no disk to keep the snapshot in.").into());
+    }
+    if is_running(lib, &m.id) {
+        let mut q = qmp(lib, &m.id)?;
+        q.set_timeout(Duration::from_secs(600));
+        let job = format!("save-{tag}");
+        let off = vdagent_off(&mut q, m);
+        let r = q
+            .execute("snapshot-save", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
+            .and_then(|_| q.wait_job(&job, Duration::from_secs(600)))
+            .map_err(explain_snapshot);
+        if off {
+            vdagent_on(&mut q);
+        }
+        r.map(|_| true)
+    } else {
+        for d in &m.disks {
+            img_snapshot(&lib.disk_path(m, d), "-c", tag)?;
+        }
+        Ok(false)
+    }
+}
+
+/// Goes back to a snapshot. A snapshot with memory resumes running (the machine is started frozen first if it was
+/// off); a disk-only one needs the machine off.
+pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_memory: bool) -> Result<(), String> {
+    let running = is_running(lib, &m.id);
+    if with_memory {
+        if !running {
+            start(lib, m, host, StartOptions { paused: true })?;
+        }
+        let mut q = qmp(lib, &m.id)?;
+        q.set_timeout(Duration::from_secs(600));
+        let job = format!("load-{tag}");
+        let off = vdagent_off(&mut q, m);
+        let r = q
+            .execute("snapshot-load", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
+            .and_then(|_| q.wait_job(&job, Duration::from_secs(600)))
+            .map_err(explain_snapshot);
+        if off {
+            vdagent_on(&mut q);
+        }
+        r?;
+        if q.status()? != "running" {
+            q.execute("cont", None)?;
+        }
+        Ok(())
+    } else {
+        if running {
+            kill(lib, &m.id)?;
+        }
+        for d in &m.disks {
+            img_snapshot(&lib.disk_path(m, d), "-a", tag)?;
+        }
+        if running {
+            start(lib, m, host, StartOptions::default())?;
+        }
+        Ok(())
+    }
+}
+
+pub fn snapshot_delete(lib: &Library, m: &Machine, tag: &str) -> Result<(), String> {
+    if is_running(lib, &m.id) {
+        let mut q = qmp(lib, &m.id)?;
+        q.set_timeout(Duration::from_secs(600));
+        let job = format!("del-{tag}");
+        q.execute("snapshot-delete", Some(json!({ "job-id": job, "tag": tag, "devices": disk_nodes(m) })))?;
+        q.wait_job(&job, Duration::from_secs(600))
+    } else {
+        for d in &m.disks {
+            img_snapshot(&lib.disk_path(m, d), "-d", tag)?;
+        }
+        Ok(())
+    }
+}
+
+/// The snapshot tags inside a disk file (to reconcile machine.json with the disk).
+pub fn disk_snapshots(path: &Path) -> Vec<String> {
+    let Ok(out) = Command::new(QEMU_IMG).args(["snapshot", "-U", "-l"]).arg(path).output() else { return vec![] };
+    String::from_utf8_lossy(&out.stdout).lines().skip(2).filter_map(|l| l.split_whitespace().nth(1).map(String::from)).collect()
+}
+
+fn img_snapshot(disk: &Path, op: &str, tag: &str) -> Result<(), String> {
+    let out = Command::new(QEMU_IMG).args(["snapshot", op, tag]).arg(disk).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// "Save state and close": keeps memory and devices in the disk and turns the machine off; the next start comes
+/// back where it was.
+pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
+    let mut q = qmp(lib, &m.id)?;
+    q.set_timeout(Duration::from_secs(600));
+    let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-saved", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
+    let _ = q.wait_job("del-saved", Duration::from_secs(60));
+    let off = vdagent_off(&mut q, m);
+    let r = q
+        .execute("snapshot-save", Some(json!({ "job-id": "save-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
+        .and_then(|_| q.wait_job("save-state", Duration::from_secs(600)))
+        .map_err(explain_snapshot);
+    if let Err(e) = r {
+        if off {
+            vdagent_on(&mut q);
+        }
+        return Err(e);
+    }
+    drop(q);
+    kill(lib, &m.id)
+}
+
+/// Starts a machine; with a saved state, it resumes from it (and the state is dropped from the disk afterwards).
+pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notices, String> {
+    if !m.saved_state {
+        return start(lib, m, host, StartOptions::default());
+    }
+    let n = start(lib, m, host, StartOptions { paused: true })?;
+    let mut q = qmp(lib, &m.id)?;
+    q.set_timeout(Duration::from_secs(600));
+    let off = vdagent_off(&mut q, m);
+    let loaded = q
+        .execute("snapshot-load", Some(json!({ "job-id": "load-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
+        .and_then(|_| q.wait_job("load-state", Duration::from_secs(600)));
+    if off {
+        vdagent_on(&mut q);
+    }
+    if q.status().ok().as_deref() != Some("running") {
+        q.execute("cont", None)?;
+    }
+    let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-state", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
+    let _ = q.wait_job("del-state", Duration::from_secs(120));
+    match loaded {
+        Ok(()) => Ok(n),
+        // the state did not load (the settings changed since?): the machine starts fresh, and says so
+        Err(e) => Ok([n, vec![trf("The saved state could not be resumed ({e}); the machine started fresh.", &[("e", e)])]].concat()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PortForward, SharedFolder};
+
+    fn host() -> Host {
+        Host {
+            cpus: 16,
+            memory_mb: 46 * 1024,
+            kvm: true,
+            kvm_device: true,
+            qemu: Some("8.2.2".into()),
+            qemu_img: true,
+            ovmf_code: Some("/fw/CODE.fd".into()),
+            ovmf_vars: Some("/fw/VARS.fd".into()),
+            ovmf_secure_code: Some("/fw/SEC.fd".into()),
+            ovmf_secure_vars: Some("/fw/SECVARS.fd".into()),
+            swtpm: false,
+            free_bytes: 0,
+        }
+    }
+
+    fn args(m: &Machine, h: &Host) -> String {
+        let lib = Library { root: "/lib".into() };
+        let p = run_paths(&lib, &m.id);
+        command_line(m, &lib, h, &p, StartOptions::default(), &[("0781".into(), "5581".into())], "pa").join(" ")
+    }
+
+    #[test]
+    fn the_command_line_follows_the_machine() {
+        let mut m = Machine::new("lab", "Lab, um");
+        m.cpus = 4;
+        m.memory_mb = 8192;
+        m.cdrom = Some("/".into()); // exists
+        m.boot_cd_first = true;
+        m.forwards.push(PortForward { proto: "tcp".into(), host: 2222, guest: 22, label: String::new() });
+        m.shared.push(SharedFolder { path: "/".into(), tag: "raiz".into(), read_only: true });
+        let a = args(&m, &host());
+        assert!(a.contains("-name Lab,, um,process=kvd-lab"), "{a}");
+        assert!(a.contains("-accel kvm -cpu host,-vmx,-svm"));
+        assert!(a.contains("-smp 4 -m 8192M"));
+        assert!(a.contains("file=/fw/CODE.fd") && a.contains("file=/lib/lab/efivars.fd"));
+        assert!(a.contains("driver=qcow2,file=disk0-file,node-name=disk0"));
+        assert!(a.contains("virtio-blk-pci,drive=disk0,id=vd0,bootindex=2"));
+        assert!(a.contains("ide-cd,drive=cd0,bus=ide.1,id=cd,bootindex=1"));
+        assert!(a.contains("hostfwd=tcp::2222-:22"));
+        assert!(a.contains("usb-host,bus=xhci.0,vendorid=0x0781,productid=0x5581"));
+        assert!(a.contains("-display none -vnc unix:"));
+        assert!(a.contains("qemu-vdagent,id=vdagent0,clipboard=on") && a.contains("name=com.redhat.spice.0,id=vdport0"));
+        assert!(a.contains("mount_tag=raiz,security_model=none,id=fs0,readonly=on"));
+        assert!(a.contains("-audiodev pa,id=snd0") && a.contains("hda-output"));
+        assert!(a.ends_with(&format!("-pidfile {}", run_paths(&Library { root: "/lib".into() }, "lab").pid.display())));
+        assert!(!a.contains(" -S "));
+    }
+
+    #[test]
+    fn choices_change_the_line() {
+        let mut m = Machine::new("x", "X");
+        m.firmware = Firmware::Bios;
+        m.network = NetworkMode::None;
+        m.clipboard = false;
+        m.sound = false;
+        m.nested = true;
+        let mut h = host();
+        h.kvm = false;
+        let a = args(&m, &h);
+        assert!(!a.contains("pflash"));
+        assert!(a.contains("-nic none"));
+        assert!(!a.contains("vdagent"));
+        assert!(!a.contains("audiodev"));
+        assert!(a.contains("-accel tcg -cpu max"));
+        m.firmware = Firmware::UefiSecureBoot;
+        let a = args(&m, &host());
+        assert!(a.contains("q35,smm=on") && a.contains("file=/fw/SEC.fd") && a.contains("efivars-secure.fd"));
+        assert!(a.contains("-cpu host "), "nested keeps vmx: {a}");
+    }
+
+    #[test]
+    fn snapshot_errors_are_explained() {
+        let e = explain_snapshot("Migration is disabled when VirtFS export path '/x' is mounted in the guest using mount_tag 't'".into());
+        assert!(e.starts_with("A shared folder is mounted"), "{e}");
+        assert_eq!(explain_snapshot("other".into()), "other");
+    }
+
+    #[test]
+    fn qemu_errors_are_explained() {
+        let e = explain("qemu-system-x86_64: -nic user,hostfwd=tcp::22-:22: Could not set up host forwarding rule 'tcp::22-:22'");
+        assert!(e.starts_with("A forwarded port is already in use"), "{e}");
+        assert!(explain("weird").starts_with("QEMU refused"));
+    }
+}
