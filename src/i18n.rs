@@ -21,6 +21,7 @@ const PT_BR: &[(&str, &str)] = &[
     ("desempenho", include_str!("../locales/pt_BR/desempenho.json")),
     ("estados", include_str!("../locales/pt_BR/estados.json")),
     ("integrado", include_str!("../locales/pt_BR/integrado.json")),
+    ("agentes", include_str!("../locales/pt_BR/agentes.json")),
 ];
 
 const LOCALES: &[&str] = &["pt_BR"];

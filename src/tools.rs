@@ -1,0 +1,851 @@
+//! The machines as tools for KalangoOS's agents (MCP through kalangod).
+//!
+//! kalangod owns the protocol, the levels, the approvals and the timeline; for each `vm.*` call it runs this program
+//! as the person who called, in two steps:
+//!
+//!   kalango-virtualdesk ferramenta --aprovacao NOME '{args}'   → {"pedir": true|false, "motivo": "…"}
+//!   kalango-virtualdesk ferramenta NOME '{args}'               → {"valor": …, "resumo": "…", "inverso": {…}|null}
+//!                                                                or {"erro": "…"}
+//!
+//! The first step reads the person's choices in Ajustes › Agentes (frame 26: never / the first time / when going back /
+//! always); the second does the work through the same code as the windows (`settings::apply`, `qemu::*`), so what an
+//! agent changes is checked the same way and shows in the open window. `inverso` is the call that undoes the action
+//! (the timeline's Desfazer).
+
+use crate::i18n::{n_, tr, trf};
+use crate::library::{Host, Library};
+use crate::model::{Machine, NetworkMode, SharedFolder};
+use crate::qemu;
+use crate::settings::{self, Effect, Setting};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// One tool as kalangod lists it.
+pub struct Tool {
+    pub name: &'static str,
+    /// the policy group in Ajustes › Agentes
+    pub group: &'static str,
+    pub description: &'static str,
+    /// 1 read · 2 change · 3 your files / the machine's system · 4 destructive (the frame's levels)
+    pub risk: u8,
+    pub read_only: bool,
+    pub destructive: bool,
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "vm.listar",
+        group: "listar",
+        description: n_("Lists the virtual machines and the state of each"),
+        risk: 1,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "vm.captura_de_tela",
+        group: "captura_de_tela",
+        description: n_("A picture of the screen of a running machine"),
+        risk: 1,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "vm.ajustes",
+        group: "ajustes",
+        description: n_("Reads or changes a machine's processors, memory, network, sound, CD…"),
+        risk: 2,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "vm.ligar",
+        group: "ligar",
+        description: n_("Turns a machine on (or resumes its saved state)"),
+        risk: 2,
+        read_only: false,
+        destructive: false,
+    },
+    Tool { name: "vm.pausar", group: "ligar", description: n_("Pauses a running machine"), risk: 2, read_only: false, destructive: false },
+    Tool { name: "vm.continuar", group: "ligar", description: n_("Continues a paused machine"), risk: 2, read_only: false, destructive: false },
+    Tool {
+        name: "vm.snapshot",
+        group: "snapshot",
+        description: n_("Takes, lists, goes back to or deletes snapshots of a machine"),
+        risk: 2,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "vm.criar",
+        group: "criar",
+        description: n_("Creates a machine, optionally with an installation disc (ISO)"),
+        risk: 2,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "vm.pastas",
+        group: "pastas",
+        description: n_("Shares a folder of yours with a machine, stops sharing, or lists"),
+        risk: 3,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "vm.copiar_arquivo",
+        group: "copiar_arquivo",
+        description: n_("Copies a file into a running machine or out of it"),
+        risk: 3,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "vm.executar",
+        group: "executar",
+        description: n_("Runs a command inside a running machine (through its guest agent)"),
+        risk: 3,
+        read_only: false,
+        destructive: true,
+    },
+    Tool {
+        name: "vm.desligar",
+        group: "desligar",
+        description: n_("Turns a machine off (asks its system, or at once with forcar)"),
+        risk: 4,
+        read_only: false,
+        destructive: true,
+    },
+    Tool {
+        name: "vm.apagar",
+        group: "desligar",
+        description: n_("Deletes a turned-off machine and its disks"),
+        risk: 4,
+        read_only: false,
+        destructive: true,
+    },
+];
+
+pub fn find(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|t| t.name == name)
+}
+
+// ------------------------------------------------------------------ the person's choices (frame 26)
+
+/// When a group asks the person first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Never,
+    FirstTime,
+    /// vm.snapshot: only going back (the current state is lost)
+    WhenGoingBack,
+    Always,
+}
+
+impl Ask {
+    pub fn id(self) -> &'static str {
+        match self {
+            Ask::Never => "nunca",
+            Ask::FirstTime => "primeira",
+            Ask::WhenGoingBack => "ao_voltar",
+            Ask::Always => "sempre",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Ask> {
+        [Ask::Never, Ask::FirstTime, Ask::WhenGoingBack, Ask::Always].into_iter().find(|a| a.id() == s)
+    }
+}
+
+/// The groups in the order of the settings page, with the default of each.
+pub const GROUPS: &[(&str, Ask)] = &[
+    ("listar", Ask::Never),
+    ("captura_de_tela", Ask::Never),
+    ("ajustes", Ask::FirstTime),
+    ("ligar", Ask::FirstTime),
+    ("snapshot", Ask::WhenGoingBack),
+    ("criar", Ask::Always),
+    ("pastas", Ask::Always),
+    ("copiar_arquivo", Ask::Always),
+    ("executar", Ask::Always),
+    ("desligar", Ask::Always),
+];
+
+pub fn policy_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config"));
+    base.join("kalango/virtualdesk/agentes.json")
+}
+
+fn policy_file() -> Value {
+    std::fs::read_to_string(policy_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+}
+
+/// The choice for a group; destructive ones (level 4) always ask, whatever the file says.
+pub fn ask_for(group: &str) -> Ask {
+    let default = GROUPS.iter().find(|g| g.0 == group).map(|g| g.1).unwrap_or(Ask::Always);
+    if group == "desligar" {
+        return Ask::Always;
+    }
+    policy_file()["grupos"][group].as_str().and_then(Ask::parse).unwrap_or(default)
+}
+
+pub fn set_ask(group: &str, a: Ask) -> Result<(), String> {
+    if group == "desligar" && a != Ask::Always {
+        return Err(tr("Turning off and deleting always ask.").into());
+    }
+    if a == Ask::WhenGoingBack && group != "snapshot" {
+        return Err("only for snapshots".into());
+    }
+    let mut v = policy_file();
+    v["grupos"][group] = json!(a.id());
+    let p = policy_path();
+    std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| e.to_string())
+}
+
+fn caller() -> String {
+    std::env::var("KALANGO_CHAMADOR").unwrap_or_default()
+}
+
+/// Whether this call needs the person's approval first.
+pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String> {
+    let t = find(name).ok_or_else(|| trf("unknown tool: {name}", &[("name", name.to_string())]))?;
+    let a = ask_for(t.group);
+    Ok(match a {
+        Ask::Never => (false, String::new()),
+        Ask::Always => (true, tr("you asked to be asked every time").to_string()),
+        Ask::WhenGoingBack => {
+            let back = args["acao"].as_str() == Some("voltar") || args["acao"].as_str() == Some("apagar");
+            (back, if back { tr("going back to a snapshot loses what changed since").to_string() } else { String::new() })
+        }
+        Ask::FirstTime => {
+            let seen = policy_file()["aprovados"][t.group].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(&caller())));
+            (!seen, if seen { String::new() } else { tr("the first time this program asks for it").to_string() })
+        }
+    })
+}
+
+/// After an approved call ran, "the first time" is over for this caller.
+fn remember(group: &str) {
+    if ask_for(group) != Ask::FirstTime || caller().is_empty() {
+        return;
+    }
+    let mut v = policy_file();
+    let mut l = v["aprovados"][group].as_array().cloned().unwrap_or_default();
+    if !l.iter().any(|c| c.as_str() == Some(&caller())) {
+        l.push(json!(caller()));
+        v["aprovados"][group] = json!(l);
+        let p = policy_path();
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap());
+    }
+}
+
+// ------------------------------------------------------------------ the calls
+
+pub struct Out {
+    pub value: Value,
+    pub summary: String,
+    pub inverse: Option<Value>,
+}
+
+fn out(value: Value, summary: impl Into<String>) -> Out {
+    Out { value, summary: summary.into(), inverse: None }
+}
+
+fn inv(tool: &str, args: Value) -> Option<Value> {
+    Some(json!({ "ferramenta": tool, "argumentos": args }))
+}
+
+fn s<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
+    a[k].as_str().filter(|v| !v.is_empty()).ok_or_else(|| trf("argument '{k}' is required", &[("k", k.to_string())]))
+}
+
+/// The machine by id or by name (agents often say the name).
+fn machine(lib: &Library, a: &Value) -> Result<Machine, String> {
+    let key = a["id"].as_str().or(a["maquina"].as_str()).or(a["nome"].as_str()).unwrap_or("").trim().to_string();
+    if key.is_empty() {
+        return Err(tr("say which machine (id or name)").into());
+    }
+    let all = lib.list();
+    all.iter()
+        .find(|m| m.id == key)
+        .or_else(|| all.iter().find(|m| m.name.eq_ignore_ascii_case(&key)))
+        .cloned()
+        .ok_or_else(|| trf("there is no machine “{m}”", &[("m", key)]))
+}
+
+fn state_word(lib: &Library, m: &Machine) -> &'static str {
+    match qemu::state(lib, &m.id).as_deref() {
+        None if m.saved_state => "estado_salvo",
+        None => "desligada",
+        Some("running") => "rodando",
+        Some("paused") => "pausada",
+        Some(_) => "ocupada",
+    }
+}
+
+fn describe(lib: &Library, m: &Machine) -> Value {
+    json!({
+        "id": m.id, "nome": m.name, "sistema": m.os, "estado": state_word(lib, m),
+        "cpus": m.cpus, "memoria_mb": m.memory_mb, "disco_gb": m.disks.first().map(|d| d.size_gb),
+        "rede": if m.network == NetworkMode::Nat { "nat" } else { "nenhuma" },
+        "area_de_transferencia": m.clipboard, "som": m.sound, "microfone": m.microphone, "aninhada": m.nested,
+        "cd": m.cdrom, "pastas": m.shared.iter().map(|f| json!({"caminho": f.path, "etiqueta": f.tag, "somente_leitura": f.read_only})).collect::<Vec<_>>(),
+        "snapshots": m.snapshots.iter().map(|s| json!({"tag": s.tag, "nome": s.name, "com_memoria": s.with_memory, "criado": s.created})).collect::<Vec<_>>(),
+        "snapshot_atual": m.current_snapshot,
+    })
+}
+
+pub fn run(lib: &Library, name: &str, a: &Value) -> Result<Out, String> {
+    let host = Host::detect(lib);
+    let r = match name {
+        "vm.listar" => {
+            let l: Vec<Value> = lib.list().iter().map(|m| describe(lib, m)).collect();
+            let n = l.len();
+            Ok(out(json!({ "maquinas": l }), trf("{n} machines", &[("n", n.to_string())])))
+        }
+        "vm.criar" => create(lib, &host, a),
+        "vm.ligar" => {
+            let m = machine(lib, a)?;
+            if qemu::is_running(lib, &m.id) {
+                return Ok(out(describe(lib, &m), trf("{n} was already on", &[("n", m.name.clone())])));
+            }
+            let notes = qemu::start_or_resume(lib, &m, &host)?;
+            let mut mm = lib.load(&m.id)?;
+            mm.saved_state = false;
+            mm.last_run = Some(crate::model::now());
+            lib.save(&mm)?;
+            Ok(Out {
+                value: json!({ "maquina": describe(lib, &mm), "avisos": notes }),
+                summary: trf("turned {n} on", &[("n", m.name.clone())]),
+                inverse: inv("vm.desligar", json!({ "id": m.id })),
+            })
+        }
+        "vm.pausar" | "vm.continuar" => {
+            let m = machine(lib, a)?;
+            if !qemu::is_running(lib, &m.id) {
+                return Err(tr("The machine is off.").into());
+            }
+            let pause = name == "vm.pausar";
+            if pause {
+                qemu::pause(lib, &m.id)?
+            } else {
+                qemu::resume(lib, &m.id)?
+            }
+            Ok(Out {
+                value: describe(lib, &m),
+                summary: if pause { trf("paused {n}", &[("n", m.name.clone())]) } else { trf("continued {n}", &[("n", m.name.clone())]) },
+                inverse: inv(if pause { "vm.continuar" } else { "vm.pausar" }, json!({ "id": m.id })),
+            })
+        }
+        "vm.desligar" => {
+            let m = machine(lib, a)?;
+            if !qemu::is_running(lib, &m.id) {
+                return Ok(out(describe(lib, &m), trf("{n} was already off", &[("n", m.name.clone())])));
+            }
+            let force = a["forcar"].as_bool().unwrap_or(false);
+            if force {
+                qemu::kill(lib, &m.id)?;
+            } else {
+                qemu::shutdown(lib, &m.id)?;
+                // the guest decides; up to a minute
+                let limit = a["espera_s"].as_u64().unwrap_or(60).min(300);
+                for _ in 0..limit * 2 {
+                    if !qemu::is_running(lib, &m.id) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if qemu::is_running(lib, &m.id) {
+                    return Err(tr("The machine's system did not turn off; call again with forcar to turn it off at once.").into());
+                }
+            }
+            Ok(Out {
+                value: describe(lib, &m),
+                summary: trf("turned {n} off", &[("n", m.name.clone())]),
+                inverse: inv("vm.ligar", json!({ "id": m.id })),
+            })
+        }
+        "vm.apagar" => {
+            let m = machine(lib, a)?;
+            if qemu::is_running(lib, &m.id) {
+                return Err(tr("Turn the machine off before deleting it.").into());
+            }
+            lib.delete(&m.id)?;
+            Ok(out(json!({ "apagada": m.id }), trf("deleted {n}", &[("n", m.name)])))
+        }
+        "vm.snapshot" => snapshot(lib, &host, a),
+        "vm.ajustes" => adjust(lib, &host, a),
+        "vm.pastas" => folders(lib, &host, a),
+        "vm.executar" => {
+            let m = machine(lib, a)?;
+            let cmd = s(a, "comando")?;
+            let secs = a["tempo_s"].as_u64().unwrap_or(120).clamp(1, 3600);
+            let mut g = crate::qmp::GuestAgent::connect(&qemu::run_paths(lib, &m.id).qga, Duration::from_secs(5))
+                .map_err(|_| tr("The machine's guest agent did not answer (is qemu-guest-agent installed in it?).").to_string())?;
+            let (code, so, se) = g.run("/bin/sh", &["-c", cmd], Duration::from_secs(secs))?;
+            let cut = |t: String| -> String {
+                if t.len() > 64_000 {
+                    format!("…{}", &t[t.len() - 64_000..])
+                } else {
+                    t
+                }
+            };
+            Ok(out(
+                json!({ "codigo": code, "saida": cut(so), "erros": cut(se) }),
+                trf("ran in {n}: code {c}", &[("n", m.name), ("c", code.to_string())]),
+            ))
+        }
+        "vm.copiar_arquivo" => copy_file(lib, a),
+        "vm.captura_de_tela" => {
+            let m = machine(lib, a)?;
+            if !qemu::is_running(lib, &m.id) {
+                return Err(tr("The machine is off.").into());
+            }
+            let dir = std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"))
+                .join("kalango/virtualdesk/capturas");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let f = dir.join(format!("{}-{}.png", m.id, crate::model::now()));
+            qemu::screenshot(lib, &m.id, &f)?;
+            let (w, h) = png_size(&f).unwrap_or((0, 0));
+            Ok(out(
+                json!({ "arquivo": f, "largura": w, "altura": h }),
+                trf("screen of {n} ({w}×{h})", &[("n", m.name), ("w", w.to_string()), ("h", h.to_string())]),
+            ))
+        }
+        _ => Err(trf("unknown tool: {name}", &[("name", name.to_string())])),
+    };
+    if r.is_ok() {
+        if let Some(t) = find(name) {
+            remember(t.group);
+        }
+    }
+    r
+}
+
+fn png_size(p: &Path) -> Option<(u32, u32)> {
+    let b = std::fs::read(p).ok()?;
+    (b.len() > 24 && &b[1..4] == b"PNG")
+        .then(|| (u32::from_be_bytes(b[16..20].try_into().unwrap()), u32::from_be_bytes(b[20..24].try_into().unwrap())))
+}
+
+fn create(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
+    let name = s(a, "nome")?.trim().to_string();
+    let mut m = Machine::new("", &name);
+    if let Some(o) = a["sistema"].as_str() {
+        m.os = o.to_string();
+    }
+    if let Some(n) = a["cpus"].as_u64() {
+        m.cpus = (n as u32).clamp(1, host.cpus.max(1));
+    }
+    if let Some(mb) = a["memoria_mb"].as_u64() {
+        if mb < crate::model::MIN_MEMORY_MB || (host.memory_mb > 0 && mb > host.memory_mb) {
+            return Err(tr("Memory must be between 256 MB and what this computer has.").into());
+        }
+        m.memory_mb = mb;
+    }
+    if let Some(gb) = a["disco_gb"].as_u64() {
+        m.disks[0].size_gb = gb.clamp(1, 4096);
+    }
+    if let Some(iso) = a["iso"].as_str().filter(|i| !i.is_empty()) {
+        let p = std::fs::canonicalize(iso).map_err(|e| format!("{iso}: {e}"))?;
+        if !p.is_file() {
+            return Err(trf("{f} is not a disc image", &[("f", iso.to_string())]));
+        }
+        if m.os.is_empty() {
+            m.os = crate::oslogo::iso_label(&p).unwrap_or_default();
+        }
+        m.cdrom = Some(p.display().to_string());
+        m.boot_cd_first = true;
+    }
+    let free = crate::library::free_space(&lib.root);
+    if free > 0 && free < 2 << 30 {
+        return Err(tr("There is not enough free space on this computer's disk.").into());
+    }
+    let m = lib.create(m)?;
+    Ok(Out {
+        summary: trf(
+            "created {n} ({c} CPUs, {mem})",
+            &[("n", m.name.clone()), ("c", m.cpus.to_string()), ("mem", crate::model::memory_label(m.memory_mb))],
+        ),
+        value: describe(lib, &m),
+        inverse: inv("vm.apagar", json!({ "id": m.id })),
+    })
+}
+
+fn snapshot(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
+    let m = machine(lib, a)?;
+    match a["acao"].as_str().unwrap_or("listar") {
+        "listar" => {
+            let l: Vec<Value> = m
+                .snapshot_timeline()
+                .iter()
+                .map(|s| json!({"tag": s.tag, "nome": s.name, "com_memoria": s.with_memory, "criado": s.created, "pai": s.parent}))
+                .collect();
+            Ok(out(json!({ "snapshots": l, "atual": m.current_snapshot }), trf("{n} snapshots of {m}", &[("n", l.len().to_string()), ("m", m.name)])))
+        }
+        "tirar" => {
+            let label = a["nome"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| tr("Taken by an agent").to_string());
+            let tag = take(lib, &m, &label)?;
+            Ok(Out {
+                value: json!({ "tag": tag, "nome": label }),
+                summary: trf("snapshot “{s}” of {m}", &[("s", label), ("m", m.name.clone())]),
+                inverse: inv("vm.snapshot", json!({ "id": m.id, "acao": "apagar", "tag": tag })),
+            })
+        }
+        "voltar" => {
+            let key = s(a, "tag").or_else(|_| s(a, "nome"))?;
+            let snap = m
+                .snapshot(key)
+                .or_else(|| m.snapshots.iter().find(|s| s.name == key))
+                .cloned()
+                .ok_or_else(|| trf("there is no snapshot “{s}”", &[("s", key.to_string())]))?;
+            // where it is now is kept first, so going back can be undone
+            let before = take(lib, &m, &tr("Before going back (automatic)"))?;
+            let m = lib.load(&m.id)?;
+            qemu::snapshot_load(lib, &m, host, &snap.tag, snap.with_memory).map_err(qemu::explain_snapshot)?;
+            let mut mm = lib.load(&m.id)?;
+            mm.current_snapshot = Some(snap.tag.clone());
+            mm.saved_state = false;
+            lib.save(&mm)?;
+            Ok(Out {
+                value: json!({ "voltou_para": snap.tag, "guardado_antes": before }),
+                summary: trf("{m} went back to “{s}”", &[("m", m.name.clone()), ("s", snap.name)]),
+                inverse: inv("vm.snapshot", json!({ "id": m.id, "acao": "voltar", "tag": before })),
+            })
+        }
+        "apagar" => {
+            let tag = s(a, "tag")?;
+            if m.snapshot(tag).is_none() {
+                return Err(trf("there is no snapshot “{s}”", &[("s", tag.to_string())]));
+            }
+            qemu::snapshot_delete(lib, &m, tag)?;
+            let mut mm = lib.load(&m.id)?;
+            mm.forget_snapshot(tag);
+            lib.save(&mm)?;
+            Ok(out(json!({ "apagado": tag }), trf("deleted snapshot {s} of {m}", &[("s", tag.to_string()), ("m", m.name)])))
+        }
+        o => Err(trf("unknown action: {a}", &[("a", o.to_string())])),
+    }
+}
+
+/// Takes a snapshot and records it in the machine's tree (the same as the window's Snapshot button).
+pub fn take(lib: &Library, m: &Machine, label: &str) -> Result<String, String> {
+    let tag = m.next_snapshot_tag();
+    let with_memory = qemu::snapshot_save(lib, m, &tag).map_err(qemu::explain_snapshot)?;
+    let mut mm = lib.load(&m.id)?;
+    let parent = mm.current_snapshot.clone();
+    mm.snapshots.push(crate::model::Snapshot {
+        tag: tag.clone(),
+        name: label.to_string(),
+        parent,
+        created: crate::model::now(),
+        with_memory,
+        description: String::new(),
+    });
+    mm.current_snapshot = Some(tag.clone());
+    lib.save(&mm)?;
+    Ok(tag)
+}
+
+fn effect_word(e: Effect) -> &'static str {
+    match e {
+        Effect::Now => "na_hora",
+        Effect::NextBoot => "ao_religar",
+    }
+}
+
+fn adjust(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
+    let m = machine(lib, a)?;
+    let mut changes: Vec<(String, Setting, Value)> = vec![];
+    let b = |k: &str| a[k].as_bool();
+    if let Some(n) = a["cpus"].as_u64() {
+        changes.push(("cpus".into(), Setting::Cpus(n as u32), json!(m.cpus)));
+    }
+    if let Some(n) = a["memoria_mb"].as_u64() {
+        changes.push(("memoria_mb".into(), Setting::MemoryMb(n), json!(m.memory_mb)));
+    }
+    if let Some(v) = b("aninhada") {
+        changes.push(("aninhada".into(), Setting::Nested(v), json!(m.nested)));
+    }
+    if let Some(v) = b("area_de_transferencia") {
+        changes.push(("area_de_transferencia".into(), Setting::Clipboard(v), json!(m.clipboard)));
+    }
+    if let Some(v) = b("som") {
+        changes.push(("som".into(), Setting::Sound(v), json!(m.sound)));
+    }
+    if let Some(v) = b("microfone") {
+        changes.push(("microfone".into(), Setting::Microphone(v), json!(m.microphone)));
+    }
+    if let Some(v) = b("tela_cheia_ao_abrir") {
+        changes.push(("tela_cheia_ao_abrir".into(), Setting::FullscreenOnStart(v), json!(m.fullscreen_on_start)));
+    }
+    if let Some(r) = a["rede"].as_str() {
+        let n = match r {
+            "nat" => NetworkMode::Nat,
+            "nenhuma" => NetworkMode::None,
+            _ => return Err(tr("rede: nat or nenhuma").into()),
+        };
+        changes.push(("rede".into(), Setting::Network(n), json!(if m.network == NetworkMode::Nat { "nat" } else { "nenhuma" })));
+    }
+    if let Some(c) = a.get("cd").filter(|c| !c.is_null()) {
+        let iso = c
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(|c| std::fs::canonicalize(c).map(|p| p.display().to_string()).map_err(|e| format!("{c}: {e}")))
+            .transpose()?;
+        changes.push(("cd".into(), Setting::Cdrom(iso), json!(m.cdrom.clone().unwrap_or_default())));
+    }
+    if let Some(n) = a["novo_nome"].as_str().filter(|n| !n.trim().is_empty()) {
+        changes.push(("novo_nome".into(), Setting::Name(n.trim().to_string()), json!(m.name)));
+    }
+    if changes.is_empty() {
+        return Ok(out(describe(lib, &m), trf("settings of {m}", &[("m", m.name)])));
+    }
+    let mut done = serde_json::Map::new();
+    let mut undo = serde_json::Map::new();
+    undo.insert("id".into(), json!(m.id));
+    for (k, st, old) in changes {
+        let e = settings::apply(lib, host, &m.id, st).map_err(|e| {
+            if done.is_empty() {
+                e
+            } else {
+                format!("{e} ({}: {})", tr("already changed"), done.keys().cloned().collect::<Vec<_>>().join(", "))
+            }
+        })?;
+        done.insert(k.clone(), json!(effect_word(e)));
+        undo.insert(k, old);
+    }
+    let mm = lib.load(&m.id)?;
+    let pending = settings::pending(lib, &mm);
+    Ok(Out {
+        summary: trf("changed {k} of {m}", &[("k", done.keys().cloned().collect::<Vec<_>>().join(", ")), ("m", m.name)]),
+        value: json!({ "efeito": done, "esperando_religar": pending, "maquina": describe(lib, &mm) }),
+        inverse: inv("vm.ajustes", Value::Object(undo)),
+    })
+}
+
+fn folders(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
+    let m = machine(lib, a)?;
+    match a["acao"].as_str().unwrap_or("listar") {
+        "listar" => Ok(out(json!({ "pastas": describe(lib, &m)["pastas"] }), trf("folders of {m}", &[("m", m.name)]))),
+        "compartilhar" => {
+            let p = std::fs::canonicalize(s(a, "caminho")?).map_err(|e| e.to_string())?;
+            let tag = a["etiqueta"].as_str().map(str::to_string).unwrap_or_else(|| crate::model::tag_for(&p.display().to_string()));
+            let ro = a["somente_leitura"].as_bool().unwrap_or(true);
+            let e = settings::apply(
+                lib,
+                host,
+                &m.id,
+                Setting::AddShared(SharedFolder { path: p.display().to_string(), tag: tag.clone(), read_only: ro }),
+            )?;
+            Ok(Out {
+                value: json!({ "etiqueta": tag, "somente_leitura": ro, "efeito": effect_word(e), "montar": format!("mount -t 9p -o trans=virtio,version=9p2000.L {tag} /mnt/{tag}") }),
+                summary: trf("shared {p} with {m}", &[("p", p.display().to_string()), ("m", m.name.clone())]),
+                inverse: inv("vm.pastas", json!({ "id": m.id, "acao": "parar", "etiqueta": tag })),
+            })
+        }
+        "parar" => {
+            let tag = s(a, "etiqueta")?;
+            let f = m.shared.iter().find(|f| f.tag == tag).cloned().ok_or_else(|| trf("no folder “{t}” is shared", &[("t", tag.to_string())]))?;
+            let e = settings::apply(lib, host, &m.id, Setting::RemoveShared(tag.to_string()))?;
+            Ok(Out {
+                value: json!({ "efeito": effect_word(e) }),
+                summary: trf("stopped sharing {p} with {m}", &[("p", f.path.clone()), ("m", m.name.clone())]),
+                inverse: inv(
+                    "vm.pastas",
+                    json!({ "id": m.id, "acao": "compartilhar", "caminho": f.path, "etiqueta": f.tag, "somente_leitura": f.read_only }),
+                ),
+            })
+        }
+        o => Err(trf("unknown action: {a}", &[("a", o.to_string())])),
+    }
+}
+
+const MAX_COPY: u64 = 64 << 20;
+
+fn copy_file(lib: &Library, a: &Value) -> Result<Out, String> {
+    let m = machine(lib, a)?;
+    let from = s(a, "de")?;
+    let to = s(a, "para")?;
+    let into = match a["sentido"].as_str().unwrap_or("para_maquina") {
+        "para_maquina" => true,
+        "da_maquina" => false,
+        _ => return Err(tr("sentido: para_maquina or da_maquina").into()),
+    };
+    let mut g = crate::qmp::GuestAgent::connect(&qemu::run_paths(lib, &m.id).qga, Duration::from_secs(10))
+        .map_err(|_| tr("The machine's guest agent did not answer (is qemu-guest-agent installed in it?).").to_string())?;
+    if into {
+        let data = std::fs::read(from).map_err(|e| format!("{from}: {e}"))?;
+        if data.len() as u64 > MAX_COPY {
+            return Err(tr("Files up to 64 MB; share a folder for bigger ones.").into());
+        }
+        let h = g.execute("guest-file-open", Some(json!({ "path": to, "mode": "w" })))?;
+        for chunk in data.chunks(1 << 20) {
+            g.execute("guest-file-write", Some(json!({ "handle": h, "buf-b64": b64_encode(chunk) })))?;
+        }
+        g.execute("guest-file-close", Some(json!({ "handle": h })))?;
+        Ok(Out {
+            value: json!({ "bytes": data.len() }),
+            summary: trf("copied {f} into {m}:{t}", &[("f", from.to_string()), ("m", m.name), ("t", to.to_string())]),
+            inverse: None,
+        })
+    } else {
+        if Path::new(to).exists() {
+            return Err(trf("{f} already exists here", &[("f", to.to_string())]));
+        }
+        let h = g.execute("guest-file-open", Some(json!({ "path": from, "mode": "r" })))?;
+        let mut data = vec![];
+        loop {
+            let r = g.execute("guest-file-read", Some(json!({ "handle": h, "count": 1 << 20 })))?;
+            data.extend(crate::qmp::b64_decode(r["buf-b64"].as_str().unwrap_or("")));
+            if data.len() as u64 > MAX_COPY {
+                let _ = g.execute("guest-file-close", Some(json!({ "handle": h })));
+                return Err(tr("Files up to 64 MB; share a folder for bigger ones.").into());
+            }
+            if r["eof"].as_bool().unwrap_or(true) {
+                break;
+            }
+        }
+        g.execute("guest-file-close", Some(json!({ "handle": h })))?;
+        std::fs::write(to, &data).map_err(|e| format!("{to}: {e}"))?;
+        Ok(Out {
+            value: json!({ "bytes": data.len(), "arquivo": to }),
+            summary: trf("copied {m}:{f} to {t}", &[("m", m.name), ("f", from.to_string()), ("t", to.to_string())]),
+            inverse: None,
+        })
+    }
+}
+
+pub fn b64_encode(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        o.push(T[(n >> 18) as usize & 63] as char);
+        o.push(T[(n >> 12) as usize & 63] as char);
+        o.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        o.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    o
+}
+
+/// The JSON Schema of each tool's arguments (kalangod repeats them; the test checks both agree on the names).
+pub fn schema(name: &str) -> Value {
+    let id = json!({"type": "string", "description": "id or name of the machine"});
+    let p = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req});
+    match name {
+        "vm.listar" => p(json!({}), &[]),
+        "vm.criar" => p(
+            json!({"nome": {"type": "string"}, "iso": {"type": "string"}, "sistema": {"type": "string"}, "cpus": {"type": "integer", "minimum": 1}, "memoria_mb": {"type": "integer", "minimum": 256}, "disco_gb": {"type": "integer", "minimum": 1}}),
+            &["nome"],
+        ),
+        "vm.ligar" | "vm.pausar" | "vm.continuar" | "vm.apagar" | "vm.captura_de_tela" => p(json!({"id": id}), &["id"]),
+        "vm.desligar" => p(json!({"id": id, "forcar": {"type": "boolean"}, "espera_s": {"type": "integer", "minimum": 1, "maximum": 300}}), &["id"]),
+        "vm.snapshot" => p(
+            json!({"id": id, "acao": {"type": "string", "enum": ["listar", "tirar", "voltar", "apagar"]}, "nome": {"type": "string"}, "tag": {"type": "string"}}),
+            &["id", "acao"],
+        ),
+        "vm.ajustes" => p(
+            json!({"id": id, "cpus": {"type": "integer", "minimum": 1}, "memoria_mb": {"type": "integer", "minimum": 256}, "aninhada": {"type": "boolean"}, "area_de_transferencia": {"type": "boolean"}, "som": {"type": "boolean"}, "microfone": {"type": "boolean"}, "tela_cheia_ao_abrir": {"type": "boolean"}, "rede": {"type": "string", "enum": ["nat", "nenhuma"]}, "cd": {"type": "string", "description": "ISO path; empty ejects"}, "novo_nome": {"type": "string"}}),
+            &["id"],
+        ),
+        "vm.pastas" => p(
+            json!({"id": id, "acao": {"type": "string", "enum": ["listar", "compartilhar", "parar"]}, "caminho": {"type": "string"}, "etiqueta": {"type": "string"}, "somente_leitura": {"type": "boolean"}}),
+            &["id", "acao"],
+        ),
+        "vm.executar" => {
+            p(json!({"id": id, "comando": {"type": "string"}, "tempo_s": {"type": "integer", "minimum": 1, "maximum": 3600}}), &["id", "comando"])
+        }
+        "vm.copiar_arquivo" => p(
+            json!({"id": id, "de": {"type": "string"}, "para": {"type": "string"}, "sentido": {"type": "string", "enum": ["para_maquina", "da_maquina"]}}),
+            &["id", "de", "para"],
+        ),
+        _ => p(json!({}), &[]),
+    }
+}
+
+/// `kalango-virtualdesk ferramenta …`: prints one JSON line and says whether it worked.
+pub fn cli(args: &[String]) -> std::process::ExitCode {
+    let print = |v: Value| println!("{v}");
+    match args {
+        [l] if l == "--listar" => {
+            print(json!(TOOLS.iter().map(|t| json!({"nome": t.name, "grupo": t.group, "descricao": t.description, "risco": t.risk, "somente_leitura": t.read_only, "destrutiva": t.destructive, "esquema": schema(t.name)})).collect::<Vec<_>>()));
+            std::process::ExitCode::SUCCESS
+        }
+        [f, name, a] if f == "--aprovacao" => {
+            match serde_json::from_str::<Value>(a).map_err(|e| e.to_string()).and_then(|a| needs_approval(name, &a)) {
+                Ok((ask, why)) => {
+                    print(json!({ "pedir": ask, "motivo": why }));
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    print(json!({ "erro": e }));
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
+        [name, a] => {
+            let lib = Library::open_default();
+            match serde_json::from_str::<Value>(a).map_err(|e| e.to_string()).and_then(|a| run(&lib, name, &a)) {
+                Ok(o) => {
+                    print(json!({ "valor": o.value, "resumo": o.summary, "inverso": o.inverse }));
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    print(json!({ "erro": e }));
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("uso: kalango-virtualdesk ferramenta --listar | --aprovacao NOME JSON | NOME JSON");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trips() {
+        for t in [&b""[..], b"a", b"ab", b"abc", b"\x00\xff\x10kalango"] {
+            assert_eq!(crate::qmp::b64_decode(&b64_encode(t)), t);
+        }
+        assert_eq!(b64_encode(b"oi"), "b2k=");
+    }
+
+    #[test]
+    fn every_tool_has_a_group_and_a_schema() {
+        for t in TOOLS {
+            assert!(GROUPS.iter().any(|g| g.0 == t.group), "{}", t.name);
+            assert_eq!(schema(t.name)["type"], "object");
+        }
+    }
+
+    #[test]
+    fn the_person_s_choices_decide_who_asks() {
+        let d = std::env::temp_dir().join(format!("kvd-tools-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &d);
+        assert!(!needs_approval("vm.listar", &json!({})).unwrap().0);
+        assert!(needs_approval("vm.executar", &json!({})).unwrap().0);
+        assert!(!needs_approval("vm.snapshot", &json!({"acao": "tirar"})).unwrap().0);
+        assert!(needs_approval("vm.snapshot", &json!({"acao": "voltar"})).unwrap().0);
+        assert!(set_ask("desligar", Ask::Never).is_err(), "level 4 always asks");
+        set_ask("executar", Ask::Never).unwrap();
+        assert!(!needs_approval("vm.executar", &json!({})).unwrap().0);
+        std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/agente");
+        assert!(needs_approval("vm.ligar", &json!({})).unwrap().0, "first time");
+        remember("ligar");
+        assert!(!needs_approval("vm.ligar", &json!({})).unwrap().0, "not again");
+        std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/outro");
+        assert!(needs_approval("vm.ligar", &json!({})).unwrap().0, "another program asks again");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

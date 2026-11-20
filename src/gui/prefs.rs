@@ -26,6 +26,7 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
         ),
     );
     col.append(&g);
+    col.append(&agents(ui));
     let g = group(tr("This computer"));
     g.append(&super::states::checklist(ui));
     col.append(&g);
@@ -55,4 +56,76 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     sc.set_hscrollbar_policy(gtk::PolicyType::Never);
     sc.set_child(Some(&col));
     sc.upcast()
+}
+
+/// What KalangoOS's agents may do with the machines (frame 26): one row per group of `vm.*` tools, with when it asks.
+fn agents(ui: &Rc<Ui>) -> gtk::Box {
+    use crate::tools::{ask_for, set_ask, Ask, GROUPS, TOOLS};
+    let g = group(tr("What the agents can do"));
+    g.append(&para(tr("What KalangoOS's agents can do with VirtualDesk (MCP tools through kalangod)."), "ka-texto2"));
+    let grid = gtk::Grid::new();
+    grid.add_css_class("ka-tabela");
+    grid.set_column_spacing(18);
+    grid.set_row_spacing(10);
+    grid.set_margin_top(12);
+    for (i, h) in [tr("Tool"), tr("What it does"), tr("Level"), tr("Asks for approval")].iter().enumerate() {
+        grid.attach(&caps(h), i as i32, 0, 1, 1);
+    }
+    let level = |r: u8, group: &str| -> (String, &'static str) {
+        match r {
+            1 => (tr("1 · read").into(), "teal"),
+            2 => (tr("2 · change").into(), "blue"),
+            3 if group == "executar" => (tr("3 · the machine's system").into(), "gold"),
+            3 => (tr("3 · your files").into(), "gold"),
+            _ => (tr("4 · destructive").into(), "red"),
+        }
+    };
+    for (row, (group_id, _)) in GROUPS.iter().enumerate() {
+        let tools: Vec<_> = TOOLS.iter().filter(|t| t.group == *group_id).collect();
+        let names = tools.iter().map(|t| t.name).collect::<Vec<_>>().join(" · ");
+        let first = tools[0];
+        let r = row as i32 + 1;
+        grid.attach(&label(&names, "ka-mono"), 0, r, 1, 1);
+        let d = label(tr(first.description), "ka-texto2");
+        d.set_hexpand(true);
+        d.set_wrap(true);
+        grid.attach(&d, 1, r, 1, 1);
+        let (lt, tok) = level(first.risk, group_id);
+        let c = chip(&lt, tok);
+        c.set_halign(gtk::Align::Start);
+        grid.attach(&c, 2, r, 1, 1);
+        let mut opts = vec![Ask::Never, Ask::FirstTime];
+        if *group_id == "snapshot" {
+            opts.push(Ask::WhenGoingBack);
+        }
+        opts.push(Ask::Always);
+        let words = |a: Ask| match a {
+            Ask::Never => tr("never").to_string(),
+            Ask::FirstTime => tr("the first time").to_string(),
+            Ask::WhenGoingBack => tr("when going back").to_string(),
+            Ask::Always => tr("always").to_string(),
+        };
+        let now = ask_for(group_id);
+        let sel = select(&opts.iter().map(|a| words(*a)).collect::<Vec<_>>(), opts.iter().position(|a| *a == now).unwrap_or(0));
+        // level 4 cannot be loosened
+        sel.set_sensitive(*group_id != "desligar");
+        if *group_id == "desligar" {
+            sel.set_tooltip_text(Some(tr("Turning off and deleting always ask.")));
+        }
+        let (u, gid) = (ui.clone(), group_id.to_string());
+        sel.connect_selected_notify(move |d| {
+            if let Some(a) = opts.get(d.selected() as usize) {
+                match set_ask(&gid, *a) {
+                    Ok(()) => u.toast(tr("Saved: the agents follow it from their next call."), None),
+                    Err(e) => u.toast(&e, None),
+                }
+            }
+        });
+        grid.attach(&sel, 3, r, 1, 1);
+    }
+    g.append(&grid);
+    let n = para(tr("The levels are kalangod's (1 read … 4 destructive); level 4 always asks. Everything an agent does goes to the system timeline, with Undo when it can be undone."), "ka-fraco");
+    n.set_margin_top(10);
+    g.append(&n);
+    g
 }

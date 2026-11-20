@@ -12,6 +12,8 @@ use std::rc::Rc;
 
 /// One machine in the mode: the listener here and the person the programs run as inside.
 pub struct Session {
+    /// kept for its Drop: the listener ends with the mode
+    #[allow(dead_code)]
     pub client: it::Client,
     pub user: String,
     pub pill: gtk::Window,
