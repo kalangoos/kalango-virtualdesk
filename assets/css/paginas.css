@@ -1,0 +1,10 @@
+/* Kalango VirtualDesk · apps, desempenho, estados. Only Design System tokens (@k_*). */
+.ka-cartao-app { padding: 16px; }
+.ka-cartao-app.fixado { border-color: alpha(@k_accent, 0.45); }
+.ka-tile-desempenho { padding: 14px 16px; }
+.ka-grafico { padding: 18px 20px; }
+.ka-por-maquina { padding: 16px 8px 16px 8px; }
+.ka-por-maquina > label.ka-caps { margin-left: 8px; }
+.ka-linha-desempenho { padding: 12px; border-radius: 6px; border: 1px solid transparent; }
+.ka-linha-desempenho.escolhido { background: alpha(@k_accent, 0.08); border-color: alpha(@k_accent, 0.35); }
+.ka-ilustracao { background: alpha(@k_accent, 0.12); border-radius: 8px; }

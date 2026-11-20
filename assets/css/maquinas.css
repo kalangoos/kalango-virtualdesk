@@ -1,0 +1,26 @@
+/* Kalango VirtualDesk · Máquinas (grade, lista e detalhe). Only Design System tokens (@k_*). */
+.ka-texto-forte { font-size: 13px; font-weight: 600; }
+.ka-estado { font-size: 12px; font-weight: 500; }
+.ka-letra { font-size: 13px; font-weight: 700; }
+.ka-letra-grande { font-size: 18px; font-weight: 700; }
+.ka-cartao-maquina { padding: 12px 12px 14px 12px; }
+.ka-cartao-maquina.escolhido { border-color: alpha(@k_accent, 0.6); }
+.ka-cartao-maquina.rodando.escolhido { border-color: @k_teal; }
+.ka-tela-miniatura { background: @k_sunken; border-radius: 4px; }
+.ka-ao-vivo { background: alpha(@k_raised, 0.95); border-radius: 4px; padding: 3px 8px; }
+.ka-texto-ao-vivo { font-size: 11px; font-weight: 500; }
+.ka-veu-pausa { background: alpha(@k_scrim, 0.45); border-radius: 4px; }
+.ka-selo-pausa { background: alpha(@k_scrim, 0.8); border-radius: 99px; }
+.ka-mais { background: @k_control; border-radius: 6px; }
+button.ka-cartao-nova { border-radius: 6px; }
+button.ka-cartao-nova:hover { border-color: @k_accent; }
+.ka-sugestao .ka-titulo-app { font-size: 13px; }
+.ka-cabeca-lista { padding: 0 16px 10px 16px; }
+.ka-linha-maquina { padding: 10px 12px; border-radius: 6px; border: 1px solid transparent; transition: background-color 120ms ease; }
+.ka-linha-maquina:hover { background: alpha(@k_realce, 0.03); }
+.ka-linha-maquina.escolhido { background: alpha(@k_accent, 0.10); border-color: alpha(@k_accent, 0.35); }
+.ka-detalhe { padding: 16px; }
+.ka-linha-tempo { background: @k_divider; min-height: 2px; }
+.ka-ponto-grande { min-width: 12px; min-height: 12px; }
+.ka-texto-ponto { font-size: 11px; font-weight: 500; }
+.ka-texto-ponto-atual { font-size: 11px; font-weight: 600; color: @k_accent_text; }

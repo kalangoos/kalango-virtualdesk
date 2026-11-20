@@ -156,3 +156,24 @@ def light_copy(nid, x, y, title):
         cmd("node.set", {"ids": [new], "fills": lf})
     text(PAGE, x, y - 70, title, 40, 600, name=title)
     return new
+
+
+LOGOS = json.load(open(os.path.join(HERE, "logos.json")))
+
+
+def logo(parent, os_id, x, y, size, radius=None):
+    """A system's mark (Simple Icons, CC0; the marks belong to their owners) on a neutral light tile (cor/knob with a
+    cor/border line), so its brand colour reads in both themes. KalangoOS uses its own symbol, and so does any
+    system without a mark (unknown, an imported disk)."""
+    r = radius if radius is not None else (6 if size >= 40 else 4)
+    if os_id not in LOGOS:
+        # a system without a mark of its own (unknown, imported disk) shows the KalangoOS symbol
+        os_id = "kalangoos"
+    t = frame(parent, x, y, size, size, f"sistema · {os_id}", fill="knob", radius=r, stroke="border")
+    inner = round(size * (0.78 if os_id == "kalangoos" else 0.6))
+    off = (size - inner) / 2
+    # the same picture the app draws (rendered by GDK from the CC0 SVG: kalango-virtualdesk --logo-png)
+    img = frame(t, off, off, inner, inner, os_id)
+    src = IMG + ("/kalangoos.png" if os_id == "kalangoos" else f"/logos/{os_id}.png")
+    cmd("image.place", {"path": src, "target": img, "mode": "fit"})
+    return t

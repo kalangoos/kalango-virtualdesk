@@ -113,14 +113,6 @@ pub fn ipv4(lib: &Library, id: &str) -> Option<String> {
     None
 }
 
-/// The guest has spice-vdagent running (the clipboard needs it).
-pub fn has_vdagent(lib: &Library, id: &str) -> Option<bool> {
-    let mut g = agent(lib, id, Duration::from_secs(2)).ok()?;
-    let (code, _, _) =
-        g.run("/bin/sh", &["-c", "pgrep -x spice-vdagent >/dev/null || pgrep -x spice-vdagentd >/dev/null"], Duration::from_secs(5)).ok()?;
-    Some(code == 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

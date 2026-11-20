@@ -9,6 +9,7 @@
  "Could not create the folder {p}: {e}": "Não deu para criar a pasta {p}: {e}",
  "Could not read the disk image: {e}": "Não deu para ler a imagem de disco: {e}",
  "Desktop": "Desktop",
+ "Installer": "Instalação",
  "Memory is more than this computer has.": "A memória é maior do que a deste computador.",
  "Memory must be at least 256 MB.": "A memória precisa ter pelo menos 256 MB.",
  "Network install": "Instalação pela rede",

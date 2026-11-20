@@ -1,8 +1,13 @@
+// callbacks of the windows are boxed closures with long types; naming each one adds nothing
+#![allow(clippy::type_complexity)]
+
 mod catalog;
 mod guest;
+mod gui;
 mod i18n;
 mod library;
 mod model;
+mod oslogo;
 mod perf;
 mod qemu;
 mod qmp;
@@ -21,6 +26,31 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
-    eprintln!("kalango-virtualdesk {}", env!("CARGO_PKG_VERSION"));
-    std::process::ExitCode::SUCCESS
+    // a system's mark as PNG at a size (the design file takes the same pictures the app draws)
+    if args.get(1).map(String::as_str) == Some("--logo-png") {
+        if let (Some(i), Some(o), Some(px)) = (args.get(2), args.get(3), args.get(4).and_then(|p| p.parse::<u32>().ok())) {
+            let svg =
+                std::fs::read_to_string(i).unwrap_or_default().replacen("width=\"24\" height=\"24\"", &format!("width=\"{px}\" height=\"{px}\""), 1);
+            match gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_owned(svg.into_bytes())) {
+                Ok(t) => {
+                    let _ = gtk::prelude::TextureExt::save_to_png(&t, o);
+                    return std::process::ExitCode::SUCCESS;
+                }
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+        return std::process::ExitCode::FAILURE;
+    }
+    if args.get(1).map(String::as_str) == Some("--version") {
+        println!("kalango-virtualdesk {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
+    }
+    // from a launcher in the dock: --maquina <id> opens a machine, --abrir-app <id> <app> opens a program in it
+    let open = args.iter().position(|a| a == "--maquina").and_then(|i| args.get(i + 1).cloned());
+    let open_app = args.iter().position(|a| a == "--abrir-app").and_then(|i| Some((args.get(i + 1)?.clone(), args.get(i + 2)?.clone())));
+    if gui::run(open, open_app) == gtk::glib::ExitCode::SUCCESS {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
 }

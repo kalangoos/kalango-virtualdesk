@@ -30,7 +30,8 @@ def build():
                     stroke="accent" if sel else None, stroke_alpha=0.35)
         thumb(row, 12, 10, 78, 44, vm["thumb"])
         text(row, 104, 14, vm["name"], 13, 600)
-        text(row, 104, 34, vm["os"], 12, 400, "muted")
+        logo(row, vm["logo"], 104, 33, 16)
+        text(row, 126, 34, vm["os"], 12, 400, "muted")
         dot(row, 380, 28, vm["color"])
         text(row, 394, 23, vm["state"], 12, 500, vm["color"] if vm["color"] != "dim" else "text2")
         if vm["cpu"]:
@@ -45,7 +46,8 @@ def build():
     D = frame(c, 948, 84, 464, 760, "Detalhe · Laboratório KalangoOS 0.3", fill="surface", radius=6, stroke="border")
     vm = VMS[0]
     thumb(D, 16, 16, 432, 243, vm["thumb"])
-    text(D, 16, 275, vm["name"], 16, 600)
+    logo(D, vm["logo"], 16, 273, 24)
+    text(D, 48, 275, vm["name"], 16, 600)
     dot(D, 16, 303, "teal")
     text(D, 30, 298, "Rodando · há 42 min · 10.0.2.15", 12, 500, "teal")
     x = 16

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>os.kalango.VirtualDesk</id>
+  <name>Kalango VirtualDesk</name>
+  <summary>Máquinas virtuais no KalangoOS, sobre QEMU/KVM</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <launchable type="desktop-id">os.kalango.VirtualDesk.desktop</launchable>
+  <url type="vcs-browser">https://github.com/kalangoos/kalango-virtualdesk</url>
+  <description>
+    <p>Crie máquinas de um .iso, de um sistema livre para baixar ou de uma cópia; rode-as numa janela,
+    pause, tire snapshots com memória, compartilhe pastas, a área de transferência e dispositivos USB,
+    e acompanhe o desempenho. Parte do KalangoOS.</p>
+  </description>
+</component>

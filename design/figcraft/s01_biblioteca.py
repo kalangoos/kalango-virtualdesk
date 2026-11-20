@@ -43,7 +43,8 @@ def card(c, x, y, vm, w=452, h=316):
         veil = frame(t, 0, 0, w - 24, th, "véu", fill="scrim", alpha=0.35)
         _ = veil
     text(k, 16, th + 24, vm["name"], 14, 600)
-    text(k, 16, th + 44, f"{vm['os']} · {vm['cpus']} {'CPU' if vm['cpus'] == 1 else 'CPUs'} · {vm['ram']}", 12, 400, "muted")
+    logo(k, vm["logo"], 16, th + 42, 20)
+    text(k, 44, th + 44, f"{vm['os']} · {vm['cpus']} {'CPU' if vm['cpus'] == 1 else 'CPUs'} · {vm['ram']}", 12, 400, "muted")
     dot(k, 16, th + 79, vm["color"])
     st = text(k, 30, th + 74, vm["state"], 12, 500, vm["color"] if vm["color"] != "dim" else "text2")
     stw = children(st, 0)["width"]

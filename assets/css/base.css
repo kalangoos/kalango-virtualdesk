@@ -1,0 +1,220 @@
+/* Kalango VirtualDesk · base. Only Design System tokens (@k_*); no shadows; corners 8 (windows, panels), 6 (cards),
+   4 (controls); circles only for switches, dots and avatars. The controls follow the Design System's components
+   (page "03 · Componentes"): Botão 36 px, Seletor, Campo de texto, Switch 40×22, Filtro, Item lateral, Item do trilho,
+   Aviso em linha, Toast, Progresso, Caixa de seleção, Segmentado.
+   Spacing scale (espaco/*): 4, 8, 12, 16, 24, 32 px. */
+
+window.ka-janela { background: @k_bg; color: @k_text; font-family: "Inter", "Roboto", "Cantarell", sans-serif; font-size: 13px; border: 1px solid @k_border; border-radius: 8px; }
+window.ka-janela.maximized, window.ka-janela.fullscreen { border-radius: 0; border: none; }
+window.ka-janela:backdrop .ka-raiz { opacity: 0.94; }
+button { all: unset; }
+text > placeholder { opacity: 1; color: @k_muted; }
+label { color: @k_text; }
+
+/* text styles */
+.ka-titulo-app { font-size: 13px; font-weight: 600; }
+.ka-titulo { font-size: 22px; font-weight: 600; }
+.ka-titulo2 { font-size: 16px; font-weight: 600; }
+.ka-titulo3 { font-size: 14px; font-weight: 600; }
+.ka-texto { font-size: 13px; }
+.ka-texto-medio { font-size: 13px; font-weight: 500; }
+.ka-texto2 { font-size: 12px; color: @k_text2; }
+.ka-fraco { font-size: 12px; color: @k_muted; }
+.ka-fraco2 { font-size: 11px; color: @k_muted; }
+.ka-apagado { font-size: 11px; color: @k_dim; }
+.ka-valor { font-size: 12px; font-weight: 500; color: @k_text2; font-feature-settings: "tnum"; }
+.ka-caps { font-size: 10px; font-weight: 600; letter-spacing: 1px; color: @k_dim; }
+.ka-link { font-size: 12px; font-weight: 500; color: @k_accent_text; }
+.ka-mono { font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace; font-size: 12px; }
+.ka-tnum { font-feature-settings: "tnum"; }
+.ka-grande { font-size: 22px; font-weight: 600; font-feature-settings: "tnum"; }
+
+/* the chrome: rail (Item do trilho), bar, pages */
+.ka-trilho { background: @k_base; border-right: 1px solid @k_border; min-width: 64px; padding: 12px 0; }
+.ka-trilho-linha { background: @k_border; min-height: 1px; margin: 3px 18px 4px 18px; }
+button.ka-trilho-botao { min-width: 44px; min-height: 40px; padding: 0; border-radius: 4px; margin: 0 10px 4px 10px; transition: background-color 120ms ease; }
+button.ka-trilho-botao:hover { background: alpha(@k_realce, 0.06); }
+button.ka-trilho-botao.ativo { background-color: alpha(@k_accent, 0.18); background-image: linear-gradient(@k_accent, @k_accent); background-size: 3px 16px; background-position: left center; background-repeat: no-repeat; }
+.ka-barra { background: @k_bg; min-height: 48px; padding: 0 12px 0 12px; border-bottom: 1px solid @k_border; }
+entry.ka-pedir { background: @k_field; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; outline: none; min-height: 30px; padding: 0 56px 0 10px; font-size: 12px; color: @k_text; }
+entry.ka-pedir:focus-within { border-color: @k_accent; }
+.ka-atalho { background: @k_control; border-radius: 4px; padding: 1px 6px; font-size: 11px; font-weight: 600; color: @k_muted; }
+button.ka-controle-janela { min-width: 16px; min-height: 16px; padding: 0; border-radius: 4px; background: @k_surface2; }
+button.ka-controle-janela:hover { background: @k_raised; }
+.ka-paginas { background: @k_bg; }
+flowbox > flowboxchild { padding: 0; }
+.ka-pagina { padding: 20px 24px 24px 24px; }
+
+/* Botão (36 px, 16 px of padding, 13 semibold) */
+button.ka-botao { min-height: 36px; padding: 0 16px; border-radius: 4px; font-size: 13px; font-weight: 600; transition: background-color 120ms ease, opacity 120ms ease; }
+button.ka-botao.ka-so-icone { padding: 0; min-width: 36px; }
+button.ka-botao:disabled { opacity: 0.45; }
+button.ka-primario { background: @k_accent; }
+button.ka-primario label { color: @k_accent_fg; }
+button.ka-primario:hover { background: shade(@k_accent, 1.06); }
+button.ka-secundario { background: @k_surface2; }
+button.ka-secundario label { color: @k_text; }
+button.ka-secundario:hover { background: @k_raised; }
+button.ka-plano { background: none; }
+button.ka-plano label { color: @k_text; }
+button.ka-plano:hover { background: alpha(@k_realce, 0.06); }
+button.ka-perigo { background: @k_red; }
+button.ka-perigo label { color: @k_accent_fg; }
+/* toolbar buttons and square glyph buttons (30 px) */
+button.ka-ferramenta { min-height: 30px; padding: 0 10px 0 3px; border-radius: 4px; font-size: 12px; font-weight: 500; transition: background-color 120ms ease; }
+button.ka-ferramenta:hover { background: alpha(@k_realce, 0.06); }
+button.ka-ferramenta.aberto, button.ka-ferramenta.ka-fundo { background: @k_control; }
+button.ka-ferramenta.ativo { background: alpha(@k_accent, 0.16); }
+button.ka-ferramenta.ativo label { color: @k_accent_text; }
+button.ka-ferramenta.ka-destaque { background: @k_accent; }
+button.ka-ferramenta.ka-destaque label { color: @k_accent_fg; }
+button.ka-ferramenta.ka-vermelho label { color: @k_red; }
+button.ka-icone, menubutton.ka-icone > button { min-width: 30px; min-height: 30px; padding: 0; border-radius: 4px; background: none; transition: background-color 120ms ease; }
+button.ka-icone:hover, menubutton.ka-icone > button:hover { background: alpha(@k_realce, 0.06); }
+button.ka-icone.ka-fundo { background: @k_control; }
+button.ka-icone.ka-fundo:hover { background: @k_raised; }
+button.ka-icone.ka-destaque { background: @k_accent; }
+button.ka-icone.ka-destaque:hover { background: shade(@k_accent, 1.06); }
+button.ka-link-botao { padding: 0; font-size: 12px; font-weight: 500; }
+button.ka-link-botao label { color: @k_accent_text; }
+button.ka-link-botao:hover label { text-decoration: underline; }
+
+/* cards, groups, rows */
+.ka-cartao { background: @k_surface; border: 1px solid @k_border; border-radius: 6px; transition: border-color 120ms ease; }
+.ka-cartao:hover { border-color: @k_divider; }
+.ka-cartao.selecionado { border: 2px solid alpha(@k_accent, 0.6); background: alpha(@k_accent, 0.10); }
+.ka-cartao.rodando { border-color: alpha(@k_teal, 0.55); }
+.ka-cartao.ligando { border-color: alpha(@k_accent, 0.55); }
+.ka-grupo { background: @k_surface; border: 1px solid @k_border; border-radius: 6px; padding: 14px 16px 16px 16px; }
+.ka-poco { background: @k_sunken; border-radius: 6px; }
+.ka-tracejado { border: 1px dashed @k_divider; border-radius: 6px; }
+.ka-tracejado:hover { border-color: @k_accent; }
+.ka-linha-div { background: @k_border; min-height: 1px; min-width: 1px; }
+.ka-sugestao { background: alpha(@k_accent, 0.08); border: 1px solid alpha(@k_accent, 0.35); border-radius: 6px; padding: 12px; }
+.ka-sugestao-icone { background: alpha(@k_accent, 0.18); border-radius: 6px; min-width: 32px; min-height: 32px; }
+.ka-codigo { background: @k_scrim; border-radius: 4px; padding: 10px 12px; }
+.ka-codigo label { font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace; font-size: 12px; color: @k_teal; }
+.ka-codigo label.ka-comentario { color: @k_dim; }
+
+/* tiles, chips, dots */
+.ka-tile { border-radius: 6px; }
+.ka-chip { border-radius: 4px; padding: 2px 7px; font-size: 11px; font-weight: 500; }
+.ka-ponto { min-width: 8px; min-height: 8px; border-radius: 99px; }
+.cor-accent.ka-tile, .cor-accent.ka-chip { background: alpha(@k_accent, 0.16); color: @k_accent_text; }
+.cor-teal.ka-tile, .cor-teal.ka-chip { background: alpha(@k_teal, 0.16); color: @k_teal; }
+.cor-gold.ka-tile, .cor-gold.ka-chip { background: alpha(@k_gold, 0.16); color: @k_gold; }
+.cor-blue.ka-tile, .cor-blue.ka-chip { background: alpha(@k_blue, 0.16); color: @k_blue; }
+.cor-purple.ka-tile, .cor-purple.ka-chip { background: alpha(@k_purple, 0.16); color: @k_purple; }
+.cor-coral.ka-tile, .cor-coral.ka-chip { background: alpha(@k_coral, 0.16); color: @k_coral; }
+.cor-red.ka-tile, .cor-red.ka-chip { background: alpha(@k_red, 0.16); color: @k_red; }
+.cor-muted.ka-chip, .cor-dim.ka-chip { background: alpha(@k_realce, 0.08); color: @k_text2; }
+.cor-accent.ka-ponto { background: @k_accent; }
+.cor-teal.ka-ponto { background: @k_teal; }
+.cor-gold.ka-ponto { background: @k_gold; }
+.cor-blue.ka-ponto { background: @k_blue; }
+.cor-red.ka-ponto { background: @k_red; }
+.cor-purple.ka-ponto { background: @k_purple; }
+.cor-dim.ka-ponto, .cor-muted.ka-ponto { background: @k_dim; }
+.cor-texto-teal { color: @k_teal; }
+.cor-texto-gold { color: @k_gold; }
+.cor-texto-blue { color: @k_blue; }
+.cor-texto-red { color: @k_red; }
+.cor-texto-accent { color: @k_accent_text; }
+.cor-texto-purple { color: @k_purple; }
+.cor-texto-text2 { color: @k_text2; }
+.cor-texto-muted { color: @k_muted; }
+
+/* Filtro */
+button.ka-filtro { border-radius: 4px; padding: 4px 10px; font-size: 12px; border: 1px solid alpha(@k_realce, 0.12); transition: background-color 120ms ease; }
+button.ka-filtro label { color: @k_text; font-size: 12px; }
+button.ka-filtro:hover { background: alpha(@k_realce, 0.06); }
+button.ka-filtro.ativo { background: @k_accent; border-color: @k_accent; padding: 3px 10px; }
+button.ka-filtro.ativo label { color: @k_accent_fg; font-weight: 600; }
+
+/* Segmentado */
+.ka-segmentado { background: @k_bg; border: 1px solid @k_border; border-radius: 4px; padding: 3px; }
+.ka-segmentado button { padding: 6px 10px; border-radius: 4px; }
+.ka-segmentado button label { font-size: 12px; color: @k_muted; }
+.ka-segmentado button.ativo { background: @k_surface2; }
+.ka-segmentado button.ativo label { color: @k_text; font-weight: 600; }
+.ka-alternar { background: @k_field; border: 1px solid @k_border; border-radius: 4px; padding: 3px; }
+.ka-alternar button { min-width: 32px; min-height: 28px; border-radius: 4px; }
+.ka-alternar button.ativo { background: @k_surface2; }
+
+/* Campo de texto, Seletor */
+.ka-rotulo { font-size: 12px; color: @k_muted; }
+.ka-ajuda { font-size: 11px; color: @k_dim; }
+entry.ka-campo { background: @k_field; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; outline: none; min-height: 38px; padding: 0 12px; font-size: 13px; color: @k_text; }
+entry.ka-campo:focus-within { border-color: @k_accent; }
+entry.ka-campo.erro { border-color: @k_red; }
+entry.ka-campo image { color: @k_muted; }
+dropdown.ka-seletor > button { background: @k_field; border: 1px solid @k_border; border-radius: 4px; min-height: 34px; padding: 0 10px 0 12px; font-size: 13px; }
+dropdown.ka-seletor > button label { color: @k_text; font-size: 13px; }
+dropdown.ka-seletor > button:hover { border-color: @k_divider; }
+dropdown.ka-seletor arrow { color: @k_muted; }
+spinbutton.ka-numero { background: @k_field; border: 1px solid @k_border; border-radius: 4px; min-height: 34px; box-shadow: none; }
+spinbutton.ka-numero text { color: @k_text; padding: 0 10px; }
+spinbutton.ka-numero button { color: @k_muted; min-width: 28px; }
+
+/* Switch 40×22, knob 18 */
+switch { background: @k_control; border-radius: 99px; border: none; min-width: 40px; min-height: 22px; padding: 0; }
+switch:checked { background: @k_accent; }
+switch slider { background: @k_knob; border-radius: 99px; min-width: 18px; min-height: 18px; margin: 2px; border: 1px solid @k_knob_borda; box-shadow: none; }
+switch image { color: transparent; }
+switch:disabled { opacity: 0.45; }
+/* Caixa de seleção */
+checkbutton { padding: 4px 6px 4px 4px; border-radius: 4px; }
+checkbutton check { background: @k_field; border: 1px solid @k_divider; border-radius: 4px; min-width: 16px; min-height: 16px; margin-right: 8px; }
+checkbutton check:checked { background: @k_accent; border-color: @k_accent; color: @k_accent_fg; }
+checkbutton label { color: @k_text; font-size: 13px; }
+/* sliders */
+scale { padding: 6px 0; }
+scale trough { background-image: none; background-color: alpha(@k_realce, 0.08); border: none; border-radius: 3px; min-height: 6px; }
+scale highlight { background-image: none; background-color: @k_accent; border: none; border-radius: 3px; margin: 0; min-height: 6px; }
+scale.ka-ouro highlight { background-color: @k_gold; }
+scale slider { background: @k_knob; border-radius: 99px; min-width: 18px; min-height: 18px; margin: -7px 0; border: 1px solid @k_knob_borda; box-shadow: none; }
+/* Progresso */
+progressbar trough { background: alpha(@k_realce, 0.10); border-radius: 2px; min-height: 4px; border: none; }
+progressbar progress { background: @k_accent; border-radius: 2px; min-height: 4px; border: none; }
+.ka-barra-uso trough { background: alpha(@k_realce, 0.08); }
+.ka-barra-uso.cor-gold progress { background: @k_gold; }
+.ka-barra-uso.cor-teal progress { background: @k_teal; }
+.ka-barra-uso.cor-blue progress { background: @k_blue; }
+
+/* Aviso em linha */
+.ka-aviso-linha { border-radius: 4px; padding: 10px 12px; }
+.ka-aviso-linha label.ka-aviso-texto { font-size: 13px; color: @k_text; }
+.ka-aviso-linha.info { background: alpha(@k_blue, 0.10); border: 1px solid alpha(@k_blue, 0.30); }
+.ka-aviso-linha.info .ka-aviso-acao label { color: @k_blue; }
+.ka-aviso-linha.atencao { background: alpha(@k_gold, 0.10); border: 1px solid alpha(@k_gold, 0.30); }
+.ka-aviso-linha.atencao .ka-aviso-acao label { color: @k_gold; }
+.ka-aviso-linha.erro { background: alpha(@k_red, 0.10); border: 1px solid alpha(@k_red, 0.30); }
+.ka-aviso-linha.erro .ka-aviso-acao label { color: @k_red; }
+.ka-aviso-linha.sucesso { background: alpha(@k_teal, 0.10); border: 1px solid alpha(@k_teal, 0.30); }
+.ka-aviso-acao label { font-size: 12px; font-weight: 600; }
+
+/* popovers and menus */
+popover > contents { background: @k_sunken; color: @k_text; border: 1px solid @k_border; border-radius: 8px; padding: 6px; box-shadow: none; }
+popover > arrow { background: @k_sunken; border: 1px solid @k_border; }
+popover.menu modelbutton { min-height: 30px; padding: 0 10px; border-radius: 6px; color: @k_text; font-size: 13px; }
+popover.menu modelbutton:hover, popover.menu modelbutton:selected { background: @k_raised; }
+popover.menu modelbutton accelerator { color: @k_dim; font-size: 12px; margin-left: 28px; }
+popover.menu separator { background: @k_border; min-height: 1px; margin: 4px 6px; }
+popover listview > row, popover list > row { min-height: 30px; padding: 0 10px; border-radius: 6px; color: @k_text; }
+popover listview > row:hover, popover listview > row:selected { background: @k_raised; }
+scrollbar { background: transparent; border: none; }
+scrollbar slider { background: alpha(@k_realce, 0.18); border-radius: 99px; min-width: 6px; min-height: 6px; }
+tooltip, tooltip.background { background: @k_raised; border-radius: 4px; border: none; box-shadow: none; }
+tooltip label { color: @k_text; font-size: 12px; }
+
+/* Toast, dialogs, veil */
+.ka-toast { background: alpha(@k_sunken, 0.97); border: 1px solid @k_divider; border-radius: 6px; padding: 10px 8px 10px 14px; min-height: 30px; }
+.ka-toast label.ka-toast-texto { font-size: 13px; }
+.ka-toast button.ka-toast-acao { background: alpha(@k_accent, 0.16); border-radius: 4px; padding: 0 10px; min-height: 28px; }
+.ka-toast button.ka-toast-acao label { color: @k_accent_text; font-size: 12px; font-weight: 600; }
+.ka-veu { background: alpha(@k_scrim, 0.6); }
+.ka-dialogo { background: @k_surface; border: 1px solid @k_border; border-radius: 8px; padding: 20px; }
+.ka-esqueleto { background: alpha(@k_realce, 0.05); border-radius: 4px; }
+/* a system's mark (Simple Icons, CC0): the brand colour on a neutral light tile, in both themes */
+.ka-logo { background: @k_knob; border: 1px solid @k_border; border-radius: 6px; }
+.ka-logo.pequeno { border-radius: 4px; }

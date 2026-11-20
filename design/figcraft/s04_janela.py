@@ -12,8 +12,7 @@ def vm_window(title, paused=False):
     cmd("node.set", {"ids": [win], "x": WX, "y": WY, "width": WW, "height": WH, "name": "Janela · Laboratório KalangoOS 0.3"})
     head = frame(win, 0, 0, WW, 48, "Barra da máquina", fill="bg")
     frame(win, 0, 48, WW, 1, "linha", fill="border")
-    tile = frame(head, 12, 10, 28, 28, "sistema", fill="accent", alpha=0.18, radius=6)
-    text(tile, 0, 6, "K", 13, 700, "accent", width=28, align="center")
+    logo(head, "kalangoos", 12, 10, 28)
     text(head, 50, 9, "Laboratório KalangoOS 0.3", 13, 600)
     if paused:
         dot(head, 50, 33, "gold")

@@ -5,9 +5,10 @@ from common import *  # noqa: F403
 
 WHICH, X, Y = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 
-CATALOG = [("KalangoOS 0.3", "pré-lançamento · 3,2 GB", "accent", "K"), ("Ubuntu 26.04 LTS", "Desktop · 6,1 GB", "coral", "U"),
-           ("Fedora 43", "Workstation · 2,4 GB", "blue", "F"), ("Debian 13", "Instalação pela rede · 650 MB", "red", "D"),
-           ("Linux Mint 22", "Cinnamon · 2,8 GB", "teal", "M"), ("Alpine 3.22", "Virtual · 64 MB", "purple", "A")]
+CATALOG = [("KalangoOS", "ainda sem imagem pública", "kalangoos"), ("Ubuntu 26.04 LTS", "Desktop · 6 GB", "ubuntu"),
+           ("Fedora 43", "Workstation · 2,6 GB", "fedora"), ("Debian 13", "Instalação pela rede · 750 MB", "debian"),
+           ("Linux Mint 22", "Cinnamon · 2,9 GB", "linuxmint"), ("Alpine", "Virtual · pequeno · 70 MB", "alpinelinux"),
+           ("Arch Linux", "Instalação · 1,2 GB", "archlinux"), ("openSUSE Tumbleweed", "Instalação pela rede · 200 MB", "opensuse")]
 
 
 def steps(c, active):
@@ -55,8 +56,7 @@ def origem():
     # the chosen file
     drop = frame(c, 24, 224, 1388, 92, "Arquivo escolhido", fill="sunken", radius=6, stroke="divider")
     cmd("node.set", {"ids": [drop], "dashes": [4, 4]})
-    t = frame(drop, 16, 22, 48, 48, "iso", fill="accent", alpha=0.16, radius=6)
-    icon(t, "disc", 12, 12, "accent")
+    logo(drop, "debian", 16, 22, 48)
     text(drop, 80, 24, "debian-13.2.0-amd64-netinst.iso", 14, 600)
     text(drop, 80, 46, "650 MB · em Downloads · reconhecido: Debian 13 (64 bits, UEFI)", 12, 400, "muted")
     chip(drop, 1388 - 16 - 92 - 120 - 12, 36, "SHA-256 confere", "teal")
@@ -64,18 +64,20 @@ def origem():
     _ = b
     caps(c, 24, 344, "Sistemas livres para baixar")
     text(c, 1412 - 260, 342, "Baixados direto do site oficial de cada um", 12, 400, "muted", width=260, align="right")
-    for i, (n, d, col, letter) in enumerate(CATALOG):
+    for i, (n, d, lid) in enumerate(CATALOG):
         x = 24 + (i % 3) * 468
         y = 372 + (i // 3) * 92
         k = frame(c, x, y, 452, 80, f"Sistema · {n}", fill="surface", radius=6, stroke="border")
-        tile = frame(k, 16, 16, 48, 48, "inicial", fill=col, alpha=0.18, radius=6)
-        text(tile, 0, 13, letter, 18, 700, col, width=48, align="center")
+        logo(k, lid, 16, 16, 48)
         text(k, 80, 20, n, 14, 600)
         text(k, 80, 42, d, 12, 400, "muted")
-        icon_button(k, 452 - 16 - 30, 25, "download", "text")
+        if lid == "kalangoos":
+            chip(k, 452 - 16 - 64, 30, "em breve", "muted", 0.08)
+        else:
+            icon_button(k, 452 - 16 - 30, 25, "download", "text", fill="control")
     note = frame(c, 24, 572, 1388, 0, "x")
     cmd("edit.delete", {"ids": [note]})
-    hint = inst("notice_info", c, 24, 576, {"Texto": "Arraste um arquivo .iso para qualquer lugar da janela para começar por ele.", "Ação": "Abrir pasta"}, w=1388)
+    hint = inst("notice_info", c, 24, 668, {"Texto": "Arraste um arquivo .iso para qualquer lugar da janela para começar por ele.", "Ação": "Abrir pasta"}, w=1388)
     _ = hint
     footer(c, "Continuar", "Cancelar", "Passo 1 de 3")
     annotate(win, "Motion: os quatro cartões de origem entram em cascata (mola suave, 24 ms). Escolher um cartão: a borda "
@@ -127,7 +129,8 @@ def recursos():
     # summary
     R = frame(c, 664, 92, 748, 690, "Resumo", fill="surface", radius=6, stroke="border")
     caps(R, 20, 20, "Resumo")
-    text(R, 20, 44, "Servidor de testes", 18, 600)
+    logo(R, "debian", 20, 44, 24)
+    text(R, 52, 44, "Servidor de testes", 18, 600)
     text(R, 20, 70, "Debian 13 · 2 CPUs · 2 GB · disco de 20 GB · UEFI · NAT", 12, 400, "muted")
     caps(R, 20, 116, "Este computador")
     items = [("Processadores", "2 de 16 núcleos", 2 / 16, 0.31, "teal"), ("Memória", "2 de 46 GB", 2 / 46, 0.48, "gold"), ("Disco", "até 20 de 84 GB livres", 20 / 84, 0.0, "blue")]
@@ -171,8 +174,7 @@ def criando():
     text(c, 24, 52, "Servidor de testes · Debian 13", 12, 400, "muted")
     steps(c, 2)
     k = frame(c, 418, 140, 600, 470, "Progresso", fill="surface", radius=6, stroke="border")
-    t = frame(k, 24, 24, 56, 56, "ícone", fill="red", alpha=0.18, radius=6)
-    text(t, 0, 15, "D", 20, 700, "red", width=56, align="center")
+    logo(k, "debian", 24, 24, 56)
     text(k, 96, 30, "Baixando o Debian 13", 16, 600)
     text(k, 96, 54, "do site oficial · 390 de 650 MB · 18 MB/s · falta 15 s", 12, 400, "muted")
     p = inst("progress60", k, 24, 104, {"Rótulo": "Download", "Valor": "60%"}, w=552)

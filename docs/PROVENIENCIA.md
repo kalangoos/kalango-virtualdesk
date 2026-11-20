@@ -42,3 +42,12 @@ Busca usada (os nomes de terceiros ficam fora deste repositório de propósito):
 # PADRAO = nome do produto | nome do fabricante | prefixo das ferramentas dele | extensões do pacote dele | 0x[0-9a-f]{6,}
 grep -rniE "$PADRAO" --exclude-dir=target --exclude-dir=.git .
 ```
+
+## Marcas dos sistemas
+
+As marcas dos sistemas (Ubuntu, Debian, Fedora, Alpine Linux, Arch Linux, openSUSE, Linux Mint, elementary, Kali
+Linux e FreeBSD), em `assets/os/*.svg`, vêm do [Simple Icons](https://github.com/simple-icons/simple-icons)
+(licença CC0-1.0), com as cores oficiais de cada uma. As marcas pertencem aos seus donos e aparecem só para dizer
+qual sistema uma máquina roda (uso nominativo), sempre sobre um quadrado neutro do Design System. O Simple Icons não
+traz mais a marca do Windows; um sistema sem marca (desconhecido, disco importado) mostra o símbolo do KalangoOS
+(`assets/os/kalangoos.png`, do próprio KalangoOS).

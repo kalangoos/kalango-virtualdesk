@@ -450,15 +450,6 @@ impl Sender {
         }
     }
 
-    /// Asks for a whole frame (after the window was hidden, for example).
-    pub fn refresh(&self) {
-        let (w, h) = {
-            let g = self.shared.0.lock().unwrap();
-            (g.width, g.height)
-        };
-        self.send(&update_request(false, w, h));
-    }
-
     pub fn close(&self) {
         let _ = self.w.lock().unwrap().shutdown(std::net::Shutdown::Both);
     }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kalango VirtualDesk
+GenericName=Máquinas virtuais
+Comment=Crie e rode máquinas virtuais com snapshots, pastas e área de transferência compartilhadas
+Exec=kalango-virtualdesk
+Icon=os.kalango.VirtualDesk
+Terminal=false
+Categories=System;Emulator;
+Keywords=máquina virtual;vm;qemu;kvm;iso;snapshot;
+StartupWMClass=os.kalango.VirtualDesk

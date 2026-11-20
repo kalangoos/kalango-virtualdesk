@@ -1,0 +1,702 @@
+//! Ajustes da máquina (frames "hardware" and "compartilhar"): the sections on the left; on the right the groups of
+//! settings, saved as they change. Processors, memory and firmware apply at the next start (a notice says so while
+//! the machine runs); USB, CD/DVD and the clipboard apply at once.
+
+use super::library_page::cpus_label;
+use super::widgets::*;
+use super::{icons, vmwin, Change, RunState, Ui};
+use crate::i18n::{tr, trf};
+use crate::model::{memory_label, tag_for, Firmware, Machine, NetworkMode, PortForward, SharedFolder};
+use gtk::prelude::*;
+use gtk::{glib, Align};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+const SECTIONS: &[(&str, &str, &str)] = &[
+    ("info", "Geral", "General"),
+    ("cpu", "hw", "Processor and memory"),
+    ("disk", "hw", "Disks"),
+    ("display", "hw", "Display"),
+    ("power", "hw", "Start-up"),
+    ("network", "share", "Network"),
+    ("usb", "share", "USB"),
+    ("folder", "share", "Shared folders"),
+    ("clip", "share", "Clipboard"),
+    ("volume", "share", "Sound and camera"),
+    ("snapshot", "snap", "Snapshots"),
+];
+
+struct Page {
+    title: gtk::Label,
+    sub: gtk::Label,
+    side: gtk::Box,
+    content: gtk::Box,
+    scroll: gtk::ScrolledWindow,
+    section: RefCell<String>,
+    building: Cell<bool>,
+}
+
+thread_local! {
+    static PAGE: RefCell<Option<Rc<Page>>> = const { RefCell::new(None) };
+}
+
+pub fn open(ui: &Rc<Ui>, id: &str) {
+    open_section(ui, id, "cpu");
+}
+
+/// Opens the settings of a machine at a section (its glyph: "cpu", "folder", "usb"…).
+pub fn open_section(ui: &Rc<Ui>, id: &str, section: &str) {
+    *ui.editing.borrow_mut() = Some(id.to_string());
+    if let Some(p) = PAGE.with(|p| p.borrow().clone()) {
+        *p.section.borrow_mut() = section.to_string();
+        build(ui, &p);
+    }
+    ui.go("ajustes-maquina");
+}
+
+pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
+    let col = vbox(0, "ka-pagina");
+    let h = hbox(8, "");
+    let back = icon_button("back", "text", tr("Back to the machines"), "");
+    let u = ui.clone();
+    back.connect_clicked(move |_| u.go("maquinas"));
+    back.set_valign(Align::Start);
+    back.set_margin_top(2);
+    h.append(&back);
+    let t = vbox(4, "");
+    let title = label("", "ka-titulo");
+    let sub = label("", "ka-fraco");
+    t.append(&title);
+    t.append(&sub);
+    h.append(&t);
+    col.append(&h);
+    let row = hbox(20, "");
+    row.set_margin_top(20);
+    row.set_vexpand(true);
+    let side = vbox(4, "ka-secoes");
+    side.set_size_request(260, -1);
+    row.append(&side);
+    let content = vbox(16, "");
+    content.set_hexpand(true);
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+    scroll.set_child(Some(&content));
+    scroll.set_hexpand(true);
+    row.append(&scroll);
+    col.append(&row);
+    let p = Rc::new(Page { title, sub, side, content, scroll, section: RefCell::new("cpu".into()), building: Cell::new(false) });
+    PAGE.with(|x| *x.borrow_mut() = Some(p.clone()));
+    {
+        let p = p.clone();
+        let last: RefCell<Option<(bool, usize)>> = RefCell::new(None);
+        ui.on_change(move |ui, c| {
+            if ui.page() != "ajustes-maquina" {
+                return;
+            }
+            let Some(id) = ui.editing.borrow().clone() else { return };
+            match c {
+                Change::Machines => build(ui, &p),
+                Change::Live => {
+                    // rebuild only when the run state changes (the notice and live controls)
+                    let key = (ui.state(&id) != RunState::Off, 0);
+                    if last.borrow().as_ref() != Some(&key) {
+                        *last.borrow_mut() = Some(key);
+                        build(ui, &p);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    col.upcast()
+}
+
+fn save(ui: &Rc<Ui>, p: &Rc<Page>, f: impl FnOnce(&mut Machine)) {
+    if p.building.get() {
+        return;
+    }
+    let Some(id) = ui.editing.borrow().clone() else { return };
+    let Some(mut m) = ui.machine(&id) else { return };
+    f(&mut m);
+    if let Err(e) = ui.lib.save(&m) {
+        ui.toast(&e, None);
+    }
+    *ui.machines.borrow_mut() = ui.lib.list();
+}
+
+fn build(ui: &Rc<Ui>, p: &Rc<Page>) {
+    let Some(id) = ui.editing.borrow().clone() else { return };
+    let Some(m) = ui.machine(&id) else {
+        ui.go("maquinas");
+        return;
+    };
+    p.building.set(true);
+    let (words, _, _) = super::library_page::state_words(ui, &m);
+    p.title.set_text(&trf("Settings · {n}", &[("n", m.name.clone())]));
+    p.sub.set_text(&format!("{} › {} · {}", tr("Machines"), m.name, words.to_lowercase()));
+    let sec = p.section.borrow().clone();
+    let group_of = SECTIONS.iter().find(|s| s.0 == sec).map(|s| s.1).unwrap_or("hw");
+    // the sections (the Design System's Item lateral)
+    while let Some(c) = p.side.first_child() {
+        p.side.remove(&c);
+    }
+    for (g, grp, t) in SECTIONS {
+        let b = gtk::Button::new();
+        b.add_css_class("ka-item-lateral");
+        let on = *g == sec;
+        if on {
+            b.add_css_class("ativo");
+        }
+        let r = hbox(12, "");
+        let i = icons::icon(g, if on { "text" } else { "muted" }, 24);
+        r.append(&i);
+        r.append(&label(tr(t), if on { "ka-texto-forte" } else { "ka-texto" }));
+        b.set_child(Some(&r));
+        let (u, pp, gg, grp) = (ui.clone(), p.clone(), g.to_string(), *grp);
+        b.connect_clicked(move |_| {
+            if grp == "snap" {
+                if let Some(id) = u.editing.borrow().clone() {
+                    vmwin::open_snapshots(&u, &id);
+                }
+                return;
+            }
+            *pp.section.borrow_mut() = gg.clone();
+            build(&u, &pp);
+        });
+        p.side.append(&b);
+    }
+    while let Some(c) = p.content.first_child() {
+        p.content.remove(&c);
+    }
+    let running = ui.state(&id) != RunState::Off;
+    match group_of {
+        "Geral" => general(ui, p, &m),
+        "share" => sharing(ui, p, &m, running),
+        _ => hardware(ui, p, &m, running),
+    }
+    p.building.set(false);
+    // the chosen section's group comes into view
+    let target = SECTIONS.iter().find(|s| s.0 == sec).map(|s| tr(s.2).to_uppercase());
+    if let Some(t) = target {
+        let (sc, content) = (p.scroll.clone(), p.content.clone());
+        glib::idle_add_local_once(move || {
+            let mut c = content.first_child();
+            while let Some(w) = c {
+                if let Some(l) = w.first_child().and_downcast::<gtk::Label>() {
+                    if l.text() == t {
+                        if let Some(pt) = w.compute_point(&content, &gtk::graphene::Point::new(0.0, 0.0)) {
+                            sc.vadjustment().set_value((pt.y() - 8.0).max(0.0) as f64);
+                        }
+                    }
+                }
+                c = w.next_sibling();
+            }
+        });
+    }
+}
+
+fn switch(on: bool) -> gtk::Switch {
+    let s = gtk::Switch::new();
+    s.set_active(on);
+    s.set_valign(Align::Center);
+    s
+}
+
+fn general(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine) {
+    let g = group(tr("General"));
+    let (fb, e, _) = field(tr("Name"), &m.name, "", Some("display"));
+    let (u, pp) = (ui.clone(), p.clone());
+    e.connect_changed(move |e| {
+        let t = e.text().trim().to_string();
+        if !t.is_empty() {
+            save(&u, &pp, |m| m.name = t);
+        }
+    });
+    g.append(&fb);
+    let (fb, e, _) = field(tr("System"), &m.os, "", None);
+    fb.set_margin_top(12);
+    let (u, pp) = (ui.clone(), p.clone());
+    e.connect_changed(move |e| {
+        let t = e.text().trim().to_string();
+        save(&u, &pp, |m| m.os = t);
+    });
+    g.append(&fb);
+    let info = label(&trf("Folder: {p}", &[("p", ui.lib.dir(&m.id).display().to_string())]), "ka-fraco2");
+    info.set_margin_top(12);
+    info.set_selectable(true);
+    g.append(&info);
+    p.content.append(&g);
+    let d = group(tr("Delete"));
+    let r = setting_row(
+        tr("Delete this machine"),
+        tr("The disk, the snapshots and the settings go away."),
+        None,
+        Some(button(tr("Delete…"), "perigo").upcast_ref()),
+    );
+    if let Some(b) = r.last_child().and_downcast::<gtk::Button>() {
+        let (u, id) = (ui.clone(), m.id.clone());
+        b.connect_clicked(move |_| super::states::confirm_delete(&u, &id));
+    }
+    group_add(&d, &r);
+    p.content.append(&d);
+}
+
+fn slider_row(title: &str, value: &str, s: &gtk::Scale, help: &str) -> gtk::Box {
+    let v = vbox(6, "");
+    let h = hbox(0, "");
+    h.append(&label(title, "ka-texto-medio"));
+    h.append(&spacer());
+    h.append(&label(value, "ka-texto-forte"));
+    v.append(&h);
+    v.append(s);
+    if !help.is_empty() {
+        v.append(&label(help, "ka-fraco2"));
+    }
+    v
+}
+
+fn hardware(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
+    let host = ui.host.borrow().clone();
+    if running {
+        let (n, a, _) =
+            notice("atencao", tr("The machine is running: processors, memory and firmware change at the next shutdown."), Some(tr("Shut down now")));
+        if let Some(a) = a {
+            let (u, id) = (ui.clone(), m.id.clone());
+            a.connect_clicked(move |_| u.shutdown(&id));
+        }
+        p.content.append(&n);
+    }
+    let g = group(tr("Processor and memory"));
+    let cs = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, host.cpus.max(2) as f64, 1.0);
+    cs.set_value(m.cpus as f64);
+    cs.set_draw_value(false);
+    let cl = trf("{n} of {t} cores", &[("n", m.cpus.to_string()), ("t", host.cpus.to_string())]);
+    let row = slider_row(tr("Processors"), &cl, &cs, "");
+    let (u, pp) = (ui.clone(), p.clone());
+    let vl = row.first_child().and_then(|h| h.last_child()).and_downcast::<gtk::Label>().unwrap();
+    let hc = host.cpus;
+    cs.connect_value_changed(move |s| {
+        let n = s.value() as u32;
+        vl.set_text(&trf("{n} of {t} cores", &[("n", n.to_string()), ("t", hc.to_string())]));
+        save(&u, &pp, |m| m.cpus = n);
+    });
+    g.append(&row);
+    let ms = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.5, (host.memory_mb as f64 / 1024.0).floor().max(1.0), 0.5);
+    ms.set_value(m.memory_mb as f64 / 1024.0);
+    ms.set_draw_value(false);
+    ms.add_css_class("ka-ouro");
+    let used = ui.live.borrow().get(&m.id).filter(|_| running).map(|l| crate::model::bytes_label(l.hist.now().rss));
+    let row = slider_row(
+        tr("Memory"),
+        &trf("{m} of {t}", &[("m", memory_label(m.memory_mb)), ("t", memory_label(host.memory_mb / 1024 * 1024))]),
+        &ms,
+        &match used {
+            Some(u) => trf(
+                "In use now: {u}. Above {h} this computer runs out of room.",
+                &[("u", u), ("h", memory_label(host.memory_mb * 2 / 3 / 1024 * 1024))],
+            ),
+            None => trf("Above {h} this computer runs out of room.", &[("h", memory_label(host.memory_mb * 2 / 3 / 1024 * 1024))]),
+        },
+    );
+    row.set_margin_top(14);
+    let vl = row.first_child().and_then(|h| h.last_child()).and_downcast::<gtk::Label>().unwrap();
+    let (u, pp) = (ui.clone(), p.clone());
+    let hm = host.memory_mb;
+    ms.connect_value_changed(move |s| {
+        let mb = (s.value() * 1024.0) as u64;
+        vl.set_text(&trf("{m} of {t}", &[("m", memory_label(mb)), ("t", memory_label(hm / 1024 * 1024))]));
+        save(&u, &pp, |m| m.memory_mb = mb);
+    });
+    g.append(&row);
+    let sw = switch(m.nested);
+    let (u, pp) = (ui.clone(), p.clone());
+    sw.connect_active_notify(move |s| {
+        let on = s.is_active();
+        save(&u, &pp, |m| m.nested = on);
+    });
+    let r = setting_row(tr("Nested virtualization"), tr("Run machines inside this machine"), None, Some(sw.upcast_ref()));
+    r.set_margin_top(14);
+    g.append(&r);
+    p.content.append(&g);
+
+    let g = group(tr("Disks"));
+    for (i, d) in m.disks.iter().enumerate() {
+        let path = ui.lib.disk_path(m, d);
+        let info = crate::library::disk_info(&path).ok();
+        let snaps_in_disk = !m.snapshots.is_empty();
+        let grow = button(tr("Grow…"), "secundario");
+        let r = setting_row(
+            &trf(
+                "{n} · {s} GB",
+                &[
+                    ("n", if i == 0 { tr("Main disk").to_string() } else { trf("Disk {n}", &[("n", (i + 1).to_string())]) }),
+                    ("s", d.size_gb.to_string()),
+                ],
+            ),
+            &trf(
+                "{f} · uses {u} · virtio · discards free blocks (TRIM)",
+                &[("f", d.format.clone()), ("u", info.map(|i| crate::model::bytes_label(i.actual_size)).unwrap_or_default())],
+            ),
+            Some("disk"),
+            Some(grow.upcast_ref()),
+        );
+        let (u, pp, id) = (ui.clone(), p.clone(), m.id.clone());
+        grow.connect_clicked(move |_| {
+            let Some(m) = u.machine(&id) else { return };
+            if u.state(&id) != RunState::Off {
+                u.toast(tr("Turn the machine off to grow its disk."), None);
+                return;
+            }
+            if snaps_in_disk {
+                u.toast(tr("A disk with snapshots cannot grow: delete them first."), None);
+                return;
+            }
+            let new = m.disks[i].size_gb + 10;
+            let path = u.lib.disk_path(&m, &m.disks[i]);
+            match crate::library::resize_disk(&path, new) {
+                Ok(()) => {
+                    save(&u, &pp, |m| m.disks[i].size_gb = new);
+                    u.toast(&trf("The disk now has {n} GB. Extend the partition inside the machine.", &[("n", new.to_string())]), None);
+                    build(&u, &pp);
+                }
+                Err(e) => u.toast(&e, None),
+            }
+        });
+        group_add(&g, &r);
+    }
+    let cd = m.cdrom.clone();
+    let eject = button(if cd.is_some() { tr("Eject") } else { tr("Choose…") }, "secundario");
+    let r = setting_row(
+        &cd.as_ref()
+            .and_then(|c| std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| tr("CD/DVD empty").to_string()),
+        tr("CD/DVD · read only"),
+        Some("disc"),
+        Some(eject.upcast_ref()),
+    );
+    let (u, pp, id) = (ui.clone(), p.clone(), m.id.clone());
+    eject.connect_clicked(move |_| {
+        let has = u.machine(&id).and_then(|m| m.cdrom).is_some();
+        if has {
+            save(&u, &pp, |m| {
+                m.cdrom = None;
+                m.boot_cd_first = false;
+            });
+            if crate::qemu::is_running(&u.lib, &id) {
+                let i2 = id.clone();
+                u.act(&id, None, move |l| crate::qemu::change_cd(l, &i2, None), |_| {});
+            }
+            build(&u, &pp);
+        } else {
+            choose_iso(&u, &pp, &id);
+        }
+    });
+    group_add(&g, &r);
+    p.content.append(&g);
+
+    let row2 = hbox(16, "");
+    row2.set_homogeneous(true);
+    let g = group(tr("Display"));
+    let res = select(&[tr("Fit the window").to_string()], 0);
+    res.set_sensitive(false);
+    group_add(&g, &setting_row(tr("Resolution"), tr("the machine's picture scales to the window"), None, Some(res.upcast_ref())));
+    group_add(&g, &setting_row(tr("Video card"), tr("virtio-vga · no 3D yet"), None, Some(label("virtio", "ka-valor").upcast_ref())));
+    let fs = switch(m.fullscreen_on_start);
+    let (u, pp) = (ui.clone(), p.clone());
+    fs.connect_active_notify(move |s| {
+        let on = s.is_active();
+        save(&u, &pp, |m| m.fullscreen_on_start = on);
+    });
+    group_add(&g, &setting_row(tr("Open in full screen"), "", None, Some(fs.upcast_ref())));
+    row2.append(&g);
+    let g = group(tr("Start-up"));
+    let fw = select(
+        &[tr("UEFI").to_string(), tr("UEFI + Secure Boot").to_string(), tr("BIOS").to_string()],
+        match m.firmware {
+            Firmware::Uefi => 0,
+            Firmware::UefiSecureBoot => 1,
+            Firmware::Bios => 2,
+        },
+    );
+    fw.set_size_request(240, -1);
+    let (u, pp) = (ui.clone(), p.clone());
+    fw.connect_selected_notify(move |d| {
+        let f = [Firmware::Uefi, Firmware::UefiSecureBoot, Firmware::Bios][d.selected().min(2) as usize];
+        save(&u, &pp, |m| m.firmware = f);
+    });
+    group_add(&g, &setting_row(tr("Firmware"), "", None, Some(fw.upcast_ref())));
+    let cdf = switch(m.boot_cd_first);
+    cdf.set_sensitive(m.cdrom.is_some());
+    let (u, pp) = (ui.clone(), p.clone());
+    cdf.connect_active_notify(move |s| {
+        let on = s.is_active();
+        save(&u, &pp, |m| m.boot_cd_first = on);
+    });
+    group_add(&g, &setting_row(tr("Start from the CD/DVD"), tr("while installing; then the disk"), None, Some(cdf.upcast_ref())));
+    let tpm = switch(false);
+    tpm.set_sensitive(false);
+    group_add(
+        &g,
+        &setting_row(
+            tr("TPM 2.0"),
+            if host.swtpm { tr("not offered yet") } else { tr("Needs swtpm on this computer") },
+            None,
+            Some(tpm.upcast_ref()),
+        ),
+    );
+    row2.append(&g);
+    p.content.append(&row2);
+}
+
+fn choose_iso(ui: &Rc<Ui>, p: &Rc<Page>, id: &str) {
+    let f = gtk::FileDialog::new();
+    f.set_title(tr("Choose an image"));
+    let (u, pp, id) = (ui.clone(), p.clone(), id.to_string());
+    f.open(Some(&ui.window), None::<&gtk::gio::Cancellable>, move |r| {
+        if let Ok(file) = r {
+            if let Some(path) = file.path() {
+                let s = path.display().to_string();
+                save(&u, &pp, |m| m.cdrom = Some(s.clone()));
+                if crate::qemu::is_running(&u.lib, &id) {
+                    let i2 = id.clone();
+                    u.act(&id, None, move |l| crate::qemu::change_cd(l, &i2, Some(&path)), |_| {});
+                }
+                build(&u, &pp);
+            }
+        }
+    });
+}
+
+fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
+    // shared folders
+    let g = group(tr("Shared folders"));
+    for (i, s) in m.shared.iter().enumerate() {
+        let r = hbox(10, "ka-poco ka-linha-pasta");
+        r.append(&icons::icon("folder", "accent", 24));
+        let v = vbox(2, "");
+        v.set_hexpand(true);
+        v.append(&line(&s.path, "ka-texto-medio"));
+        v.append(&line(&trf("in the machine: tag “{t}”", &[("t", s.tag.clone())]), "ka-fraco2"));
+        r.append(&v);
+        let ro = gtk::Button::new();
+        ro.add_css_class("ka-chip-botao");
+        ro.set_child(Some(&chip(if s.read_only { tr("read only") } else { tr("read and write") }, if s.read_only { "gold" } else { "muted" })));
+        let (u, pp) = (ui.clone(), p.clone());
+        ro.connect_clicked(move |_| {
+            save(&u, &pp, |m| m.shared[i].read_only = !m.shared[i].read_only);
+            build(&u, &pp);
+        });
+        r.append(&ro);
+        let del = icon_button("trash", "muted", tr("Remove"), "");
+        let (u, pp) = (ui.clone(), p.clone());
+        del.connect_clicked(move |_| {
+            save(&u, &pp, |m| {
+                m.shared.remove(i);
+            });
+            build(&u, &pp);
+        });
+        r.append(&del);
+        r.set_margin_bottom(8);
+        g.append(&r);
+    }
+    let add = link(tr("+ Add folder"));
+    let (u, pp) = (ui.clone(), p.clone());
+    add.connect_clicked(move |_| {
+        let f = gtk::FileDialog::new();
+        f.set_title(tr("Folder to share"));
+        let (u2, p2) = (u.clone(), pp.clone());
+        f.select_folder(Some(&u.window), None::<&gtk::gio::Cancellable>, move |r| {
+            if let Ok(file) = r {
+                if let Some(path) = file.path() {
+                    let s = path.display().to_string();
+                    save(&u2, &p2, |m| {
+                        let mut tag = tag_for(&s);
+                        let mut n = 2;
+                        while m.shared.iter().any(|x| x.tag == tag) {
+                            tag = format!("{}_{n}", tag_for(&s));
+                            n += 1;
+                        }
+                        m.shared.push(SharedFolder { path: s.clone(), tag, read_only: false });
+                    });
+                    build(&u2, &p2);
+                }
+            }
+        });
+    });
+    g.append(&add);
+    if let Some(s) = m.shared.first() {
+        let c = caps(tr("To mount it in the machine's Linux"));
+        c.set_margin_top(16);
+        c.set_margin_bottom(8);
+        g.append(&c);
+        let code = hbox(8, "ka-codigo");
+        let v = vbox(4, "");
+        v.set_hexpand(true);
+        let cmd = format!("sudo mkdir -p /mnt/{t} && sudo mount -t 9p -o trans=virtio,version=9p2000.L {t} /mnt/{t}", t = s.tag);
+        let l = label(&cmd, "ka-mono");
+        l.set_selectable(true);
+        l.set_wrap(true);
+        v.append(&l);
+        v.append(&label(tr("# unmount it before a snapshot with memory"), "ka-mono ka-comentario"));
+        code.append(&v);
+        let cp = icon_button("copy", "muted", tr("Copy"), "");
+        cp.connect_clicked(move |b| {
+            b.clipboard().set_text(&cmd);
+            if let Some(i) = b.child().and_downcast::<gtk::Image>() {
+                icons::set(&i, "check", "teal", 24);
+                let i2 = i.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || icons::set(&i2, "copy", "muted", 24));
+            }
+        });
+        code.append(&cp);
+        g.append(&code);
+        if running {
+            let n = label(tr("Folders added now appear at the next start."), "ka-fraco2");
+            n.set_margin_top(8);
+            g.append(&n);
+        }
+    }
+    p.content.append(&g);
+
+    // clipboard
+    let g = group(tr("Clipboard"));
+    let cs = switch(m.clipboard);
+    let (u, pp, id) = (ui.clone(), p.clone(), m.id.clone());
+    cs.connect_active_notify(move |s| {
+        let on = s.is_active();
+        save(&u, &pp, |m| m.clipboard = on);
+        if crate::qemu::is_running(&u.lib, &id) {
+            let i2 = id.clone();
+            u.act(&id, None, move |l| crate::qemu::set_clipboard_channel(l, &i2, on), |_| {});
+        }
+    });
+    group_add(&g, &setting_row(tr("Copy and paste between this computer and the machine"), tr("Text both ways"), None, Some(cs.upcast_ref())));
+    let agent_state = if !running {
+        tr("checked while the machine runs").to_string()
+    } else if !ui.live.borrow().get(&m.id).map(|l| l.agent).unwrap_or(false) {
+        tr("install spice-vdagent in the machine").to_string()
+    } else {
+        tr("guest agent answers").to_string()
+    };
+    group_add(&g, &setting_row(tr("spice-vdagent in the machine"), "", None, Some(label(&agent_state, "ka-valor").upcast_ref())));
+    p.content.append(&g);
+
+    let row2 = hbox(16, "");
+    row2.set_homogeneous(true);
+    // USB
+    let g = group(tr("USB"));
+    let devs: Vec<_> = crate::qemu::host_usb().into_iter().filter(|u| !u.hub && u.vendor != "1d6b").collect();
+    if devs.is_empty() {
+        g.append(&label(tr("No USB device plugged in."), "ka-fraco"));
+    }
+    let mut any_denied = false;
+    for d in devs {
+        let on = m.usb.iter().any(|x| x.vendor == d.vendor && x.product == d.product);
+        any_denied |= !d.writable;
+        let s = switch(on);
+        s.set_sensitive(d.writable);
+        let (u, pp, id) = (ui.clone(), p.clone(), m.id.clone());
+        let dd = d.clone();
+        s.connect_active_notify(move |s| {
+            let want = s.is_active();
+            save(&u, &pp, |m| {
+                m.usb.retain(|x| !(x.vendor == dd.vendor && x.product == dd.product));
+                if want {
+                    m.usb.push(crate::model::UsbDevice { vendor: dd.vendor.clone(), product: dd.product.clone(), name: dd.name.clone() });
+                }
+            });
+            if crate::qemu::is_running(&u.lib, &id) {
+                let (v, p2, i2) = (dd.vendor.clone(), dd.product.clone(), id.clone());
+                u.act(&id, None, move |l| crate::qemu::usb_attach(l, &i2, &v, &p2, want), |_| {});
+            }
+        });
+        let sub = format!("{}:{}{}", d.vendor, d.product, if on { format!(" · {}", tr("connected")) } else { String::new() });
+        group_add(&g, &setting_row(&d.name, &sub, Some(if d.name.to_lowercase().contains("cam") { "camera" } else { "usb" }), Some(s.upcast_ref())));
+    }
+    if any_denied {
+        let l = para(tr("Greyed out: this user cannot open those devices (/dev/bus/usb). A udev rule for the plugdev group allows it."), "ka-fraco2");
+        l.set_margin_top(12);
+        g.append(&l);
+    }
+    row2.append(&g);
+    // network
+    let g = group(tr("Network"));
+    let mode = select(&[tr("NAT").to_string(), tr("No network").to_string()], if m.network == NetworkMode::Nat { 0 } else { 1 });
+    mode.set_size_request(200, -1);
+    let (u, pp) = (ui.clone(), p.clone());
+    mode.connect_selected_notify(move |d| {
+        let n = if d.selected() == 0 { NetworkMode::Nat } else { NetworkMode::None };
+        save(&u, &pp, |m| m.network = n);
+        build(&u, &pp);
+    });
+    group_add(&g, &setting_row(tr("Mode"), tr("The machine reaches the internet through this computer"), None, Some(mode.upcast_ref())));
+    if m.network == NetworkMode::Nat {
+        let c = caps(tr("Forwarded ports"));
+        c.set_margin_top(14);
+        c.set_margin_bottom(8);
+        g.append(&c);
+        for (i, f) in m.forwards.iter().enumerate() {
+            let r = hbox(10, "ka-poco ka-linha-porta");
+            r.append(&label(&format!("{} {} → {}", f.proto.to_uppercase(), f.host, f.guest), "ka-mono"));
+            r.append(&line(&f.label, "ka-fraco"));
+            let del = icon_button("trash", "muted", tr("Remove"), "");
+            let (u, pp) = (ui.clone(), p.clone());
+            del.connect_clicked(move |_| {
+                save(&u, &pp, |m| {
+                    m.forwards.remove(i);
+                });
+                build(&u, &pp);
+            });
+            r.append(&del);
+            r.set_margin_bottom(6);
+            g.append(&r);
+        }
+        let add = hbox(8, "");
+        let hp = gtk::SpinButton::with_range(1024.0, 65535.0, 1.0);
+        hp.add_css_class("ka-numero");
+        hp.set_value(2222.0 + m.forwards.len() as f64);
+        let gp = gtk::SpinButton::with_range(1.0, 65535.0, 1.0);
+        gp.add_css_class("ka-numero");
+        gp.set_value(22.0);
+        add.append(&label(tr("This computer"), "ka-fraco"));
+        add.append(&hp);
+        add.append(&label("→", "ka-fraco"));
+        add.append(&gp);
+        let b = link(tr("+ Forward port"));
+        let (u, pp) = (ui.clone(), p.clone());
+        b.connect_clicked(move |_| {
+            let (h, gg) = (hp.value() as u16, gp.value() as u16);
+            save(&u, &pp, |m| {
+                m.forwards.push(PortForward { proto: "tcp".into(), host: h, guest: gg, label: if gg == 22 { "SSH".into() } else { String::new() } })
+            });
+            build(&u, &pp);
+        });
+        add.append(&b);
+        g.append(&add);
+        if running {
+            let n = label(tr("Port changes apply at the next start."), "ka-fraco2");
+            n.set_margin_top(8);
+            g.append(&n);
+        }
+    }
+    row2.append(&g);
+    p.content.append(&row2);
+    // sound
+    let g = group(tr("Sound and camera"));
+    let snd = switch(m.sound);
+    let (u, pp) = (ui.clone(), p.clone());
+    snd.connect_active_notify(move |s| {
+        let on = s.is_active();
+        save(&u, &pp, |m| m.sound = on);
+    });
+    group_add(&g, &setting_row(tr("Machine sound"), tr("plays on this computer's speakers"), Some("volume"), Some(snd.upcast_ref())));
+    let mic = switch(m.microphone);
+    let (u, pp) = (ui.clone(), p.clone());
+    mic.connect_active_notify(move |s| {
+        let on = s.is_active();
+        save(&u, &pp, |m| m.microphone = on);
+    });
+    group_add(&g, &setting_row(tr("Microphone"), tr("the machine hears this computer's microphone"), Some("mic"), Some(mic.upcast_ref())));
+    let _ = cpus_label;
+    p.content.append(&g);
+}

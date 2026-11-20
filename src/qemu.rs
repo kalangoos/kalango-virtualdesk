@@ -457,6 +457,19 @@ fn vdagent_on(q: &mut Qmp) {
     }
 }
 
+/// Plugs or unplugs the clipboard channel of a running machine (the switch in its window).
+pub fn set_clipboard_channel(lib: &Library, id: &str, on: bool) -> Result<(), String> {
+    let mut q = qmp(lib, id)?;
+    let mut m = Machine::new(id, "");
+    m.clipboard = true;
+    if on {
+        vdagent_on(&mut q);
+    } else {
+        vdagent_off(&mut q, &m);
+    }
+    Ok(())
+}
+
 fn disk_nodes(m: &Machine) -> Vec<String> {
     (0..m.disks.len()).map(|i| format!("disk{i}")).collect()
 }

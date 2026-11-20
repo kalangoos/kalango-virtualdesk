@@ -1,0 +1,8 @@
+/* Kalango VirtualDesk · ajustes da máquina e do app. Only Design System tokens (@k_*). */
+button.ka-item-lateral { min-height: 38px; padding: 0 12px; border-radius: 4px; transition: background-color 120ms ease; }
+button.ka-item-lateral:hover { background: alpha(@k_realce, 0.04); }
+button.ka-item-lateral.ativo { background: alpha(@k_accent, 0.18); }
+.ka-linha-pasta { padding: 8px 10px; }
+.ka-linha-porta { padding: 4px 6px 4px 12px; }
+button.ka-chip-botao { padding: 0; }
+.ka-linha-ajuste { min-height: 24px; }

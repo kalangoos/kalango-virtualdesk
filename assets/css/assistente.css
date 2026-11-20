@@ -1,0 +1,22 @@
+/* Kalango VirtualDesk · nova máquina. Only Design System tokens (@k_*). */
+.ka-passos label.ka-passo-texto { font-size: 13px; color: @k_muted; }
+.ka-passos label.ka-passo-texto.atual { color: @k_text; font-weight: 600; }
+.ka-passo-marca { border-radius: 99px; border: 1px solid @k_divider; }
+.ka-passo-marca.atual { background: @k_accent; border-color: @k_accent; }
+.ka-passo-marca.atual label { color: @k_accent_fg; }
+.ka-passo-marca.feito { background: @k_accent; border-color: @k_accent; }
+.ka-passo-numero { font-size: 11px; font-weight: 600; color: @k_muted; }
+.ka-passo-linha { background: @k_divider; }
+.ka-passo-linha.feito { background: @k_accent; }
+button.ka-origem { padding: 16px; border-radius: 6px; min-height: 80px; }
+button.ka-origem.selecionado, button.ka-sistema.selecionado { border: 2px solid alpha(@k_accent, 0.6); background: alpha(@k_accent, 0.10); padding: 15px; }
+.ka-marcado { background: @k_accent; border-radius: 99px; }
+button.ka-sistema { padding: 16px; border-radius: 6px; }
+.ka-escolhido { background: @k_sunken; padding: 20px 16px; }
+.ka-resumo { padding: 20px; }
+.ka-progresso-criar { padding: 24px; }
+.ka-passo-icone { border-radius: 99px; }
+.ka-passo-icone.cor-teal { background: alpha(@k_teal, 0.16); }
+.ka-passo-icone.cor-accent { background: alpha(@k_accent, 0.16); }
+.ka-passo-icone.cor-muted { background: alpha(@k_realce, 0.08); }
+.ka-rodape { min-height: 36px; }

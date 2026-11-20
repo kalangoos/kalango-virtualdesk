@@ -127,11 +127,41 @@ pub const CATALOG: &[Entry] = &[
         memory_mb: 512,
         disk_gb: 8,
     },
+    Entry {
+        id: "arch",
+        name: "Arch Linux",
+        desc: n_("Installer"),
+        color: "blue",
+        letter: "A",
+        size_hint: "1,4 GB",
+        source: Source::Sums {
+            dir: "https://geo.mirror.pkgbuild.com/iso/latest/",
+            sums: "sha256sums.txt",
+            prefix: "archlinux-20",
+            suffix: "-x86_64.iso",
+        },
+        cpus: 2,
+        memory_mb: 2048,
+        disk_gb: 20,
+    },
+    Entry {
+        id: "opensuse",
+        name: "openSUSE Tumbleweed",
+        desc: n_("Network install"),
+        color: "teal",
+        letter: "O",
+        size_hint: "200 MB",
+        source: Source::Sums {
+            dir: "https://download.opensuse.org/tumbleweed/iso/",
+            sums: "openSUSE-Tumbleweed-NET-x86_64-Current.iso.sha256",
+            prefix: "openSUSE-Tumbleweed-NET-x86_64",
+            suffix: ".iso",
+        },
+        cpus: 2,
+        memory_mb: 2048,
+        disk_gb: 20,
+    },
 ];
-
-pub fn entry(id: &str) -> Option<&'static Entry> {
-    CATALOG.iter().find(|e| e.id == id)
-}
 
 /// (sha256, file) pairs from a checksum file in either common format.
 pub fn parse_sums(text: &str) -> Vec<(String, String)> {
@@ -246,7 +276,6 @@ pub fn sha256_file(p: &Path) -> Result<String, String> {
 
 /// A download in progress (curl in the background into `<file>.part`).
 pub struct Download {
-    pub url: String,
     pub dest: PathBuf,
     pub sha256: String,
     pub total: u64,
@@ -274,7 +303,7 @@ impl Download {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
-        Ok(Download { url: url.into(), dest: dest.into(), sha256: sha256.into(), total, child })
+        Ok(Download { dest: dest.into(), sha256: sha256.into(), total, child })
     }
 
     pub fn done_bytes(&self) -> u64 {

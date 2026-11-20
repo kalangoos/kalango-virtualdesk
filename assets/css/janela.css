@@ -1,0 +1,31 @@
+/* Kalango VirtualDesk · janela da máquina. Only Design System tokens (@k_*). */
+.ka-barra-maquina { background: @k_bg; min-height: 48px; padding: 0 12px; border-bottom: 1px solid @k_border; }
+.ka-estado-pequeno { font-size: 11px; font-weight: 500; }
+.ka-ferramentas { background: @k_surface; border: 1px solid @k_border; border-radius: 6px; padding: 3px; }
+menubutton.ka-ferramenta-menu > button { min-height: 30px; padding: 0 2px 0 3px; border-radius: 4px; font-size: 12px; font-weight: 500; background: none; transition: background-color 120ms ease; }
+menubutton.ka-ferramenta-menu > button:hover, menubutton.ka-ferramenta-menu > button:checked { background: @k_control; }
+menubutton.ka-ferramenta-menu label { font-size: 12px; font-weight: 500; }
+.ka-ferramentas button.ka-ferramenta label { font-size: 12px; }
+.ka-div-ferramentas { background: @k_divider; margin: 0 4px; }
+.ka-fundo-tela { background: @k_scrim; }
+.ka-tela-maquina { background: @k_scrim; }
+.ka-veu-maquina { background: alpha(@k_scrim, 0.6); }
+.ka-veu-maquina.opaco { background: @k_scrim; }
+.ka-selo { border-radius: 99px; }
+.ka-selo.cor-gold { background: alpha(@k_gold, 0.16); }
+.ka-selo.cor-accent { background: alpha(@k_accent, 0.16); }
+.ka-selo.cor-muted { background: alpha(@k_realce, 0.08); }
+.ka-titulo-veu { font-size: 20px; font-weight: 600; }
+.ka-veu-maquina label.ka-texto2 { color: @k_text2; }
+.ka-dica-teclado { background: alpha(@k_raised, 0.96); border-radius: 6px; padding: 6px 14px 6px 8px; }
+.ka-folha-snapshots { background: @k_sunken; border-left: 1px solid @k_border; padding: 18px 20px; }
+.ka-trilho-tempo { background: @k_divider; }
+.ka-item-tempo { padding: 8px 12px 10px 22px; border-radius: 6px; border: 1px solid transparent; }
+.ka-item-tempo.escolhido { background: alpha(@k_accent, 0.08); border-color: alpha(@k_accent, 0.35); }
+.ka-no-tempo { min-width: 14px; min-height: 14px; border-radius: 99px; background: @k_text2; margin-top: 2px; }
+.ka-no-tempo.marcado { background: @k_accent; }
+.ka-no-tempo.atual { background: @k_sunken; border: 3px solid @k_accent; min-width: 8px; min-height: 8px; }
+button.ka-item-menu { padding: 6px 10px; border-radius: 6px; }
+button.ka-item-menu:hover { background: @k_raised; }
+.ka-popover-dispositivos { padding: 8px 6px; }
+.ka-linha-dispositivo { padding: 6px 0; }
