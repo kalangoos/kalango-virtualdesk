@@ -193,6 +193,10 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     sug.append(&see);
     sug.set_visible(false);
     col.append(&sug);
+    // the other suggestions and what the agent did (frame 24)
+    let strip = super::agente::strip(ui);
+    strip.set_margin_top(12);
+    col.append(&strip);
 
     // filters
     let frow = hbox(8, "");

@@ -6,3 +6,14 @@ button.ka-item-lateral.ativo { background: alpha(@k_accent, 0.18); }
 .ka-linha-porta { padding: 4px 6px 4px 12px; }
 button.ka-chip-botao { padding: 0; }
 .ka-linha-ajuste { min-height: 24px; }
+/* Vídeo e GPU (frames 17–18) */
+.ka-modo-gpu { background: @k_surface; border: 1px solid @k_border; border-radius: 6px; padding: 16px; }
+.ka-modo-gpu:hover { background: alpha(@k_accent, 0.05); }
+.ka-modo-gpu.ativo { background: alpha(@k_accent, 0.10); border: 2px solid alpha(@k_accent, 0.6); padding: 15px; }
+.ka-modo-icone { border-radius: 6px; min-width: 40px; min-height: 40px; }
+.ka-modo-icone.cor-teal { background: alpha(@k_teal, 0.16); }
+.ka-modo-icone.cor-gold { background: alpha(@k_gold, 0.16); }
+.ka-modo-icone.cor-accent { background: alpha(@k_accent, 0.16); }
+.ka-modo-icone.cor-muted { background: alpha(@k_muted, 0.08); }
+.ka-linha-gpu { background: @k_sunken; border-radius: 6px; padding: 10px 12px; margin-top: 8px; }
+.ka-passo-dialogo { background: @k_sunken; border-radius: 6px; padding: 10px 12px; }

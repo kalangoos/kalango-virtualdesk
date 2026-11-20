@@ -296,6 +296,8 @@ pub struct Host {
     pub free_bytes: u64,
     /// /dev/vhost-vsock can be opened (integrated mode)
     pub vsock: bool,
+    /// a GPU render node for shared 3D (virgl)
+    pub render_node: Option<PathBuf>,
 }
 
 impl Host {
@@ -331,6 +333,7 @@ impl Host {
             ovmf_secure_vars: first(&["/usr/share/OVMF/OVMF_VARS_4M.ms.fd"]),
             swtpm,
             free_bytes,
+            render_node: (0..8).map(|i| PathBuf::from(format!("/dev/dri/renderD{}", 128 + i))).find(|p| p.exists()),
             vsock: std::fs::OpenOptions::new().read(true).write(true).open("/dev/vhost-vsock").is_ok(),
         }
     }

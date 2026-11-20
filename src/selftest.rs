@@ -568,3 +568,76 @@ pub fn integrated(dir: &Path, iso: &Path) -> Result<(), String> {
     }
     r
 }
+
+/// Shared 3D for real: a machine with virgl (virtio-vga-gl drawn off screen by this computer's GPU) boots, its
+/// screen still comes over VNC, and the Linux inside sees a virgl card (`--testar-gpu DIR ISO`).
+pub fn gpu(dir: &Path, iso: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let iso = &std::fs::canonicalize(iso).map_err(|e| e.to_string())?;
+    let lib = Library::at(dir.join("maquinas"));
+    let host = Host::detect(&lib);
+    let mut gh = crate::gpu::detect();
+    crate::gpu::name_cards(&mut gh);
+    for c in &gh.cards {
+        println!(
+            "info {} {} · driver {} · grupo {:?} {:?} · tela {} · livre p/ passagem: {}",
+            c.addr,
+            c.name,
+            c.driver,
+            c.iommu_group,
+            c.group_devices,
+            c.drives_display,
+            crate::gpu::dedicated_unavailable(&gh, c).map(|w| format!("não ({w})")).unwrap_or_else(|| "sim".into())
+        );
+    }
+    println!(
+        "info IOMMU {} · linha do kernel pede: {} · virgl {} · venus {} · vfio {}",
+        gh.iommu_on, gh.iommu_cmdline, gh.qemu_virgl, gh.qemu_venus, gh.qemu_vfio
+    );
+    let mut m = Machine::new("", "GPU");
+    m.memory_mb = 768;
+    m.disks[0].size_gb = 1;
+    m.cdrom = Some(iso.display().to_string());
+    m.boot_cd_first = true;
+    m.sound = false;
+    let m = lib.create(m)?;
+    let id = m.id.clone();
+    let r = (|| -> Result<(), String> {
+        step(
+            "shared 3D chosen",
+            crate::settings::apply(&lib, &host, &id, crate::settings::Setting::Gpu(crate::model::GpuMode::Shared3d, None)).map(|e| format!("{e:?}")),
+        )?;
+        let m = lib.load(&id)?;
+        step("start with virgl", qemu::start(&lib, &m, &host, qemu::StartOptions::default()).map(|n| n.join("; ")))?;
+        let line = cmdline(&lib, &id);
+        step(
+            "virtio-vga-gl + egl-headless",
+            if line.contains("virtio-vga-gl") && line.contains("egl-headless") { Ok(String::new()) } else { Err(line.clone()) },
+        )?;
+        step("agent", alpine_agent(&lib, &id).map(|_| String::new()))?;
+        let (_, feats) = guest(&lib, &id, "dmesg | grep -i 'features:' | head -3")?;
+        step("the guest sees virgl", if feats.contains("+virgl") { Ok(feats.clone()) } else { Err(feats.clone()) })?;
+        let shot = dir.join("tela-virgl.png");
+        qemu::screenshot(&lib, &id, &shot)?;
+        let size = std::fs::metadata(&shot).map(|m| m.len()).unwrap_or(0);
+        step(
+            "screen over VNC with virgl",
+            if size > 2000 { Ok(format!("{} ({size} bytes)", shot.display())) } else { Err(format!("{size} bytes")) },
+        )?;
+        // the GPU this machine uses, and how busy it is
+        if let Some(c) = gh.cards.iter().find(|c| c.render_node.as_deref() == host.render_node.as_deref()) {
+            step("GPU in use", Ok(format!("{} · {}%", c.name, crate::gpu::load(c).map(|l| l.to_string()).unwrap_or_else(|| "?".into()))))?;
+        }
+        Ok(())
+    })()
+    .inspect_err(|e| println!("FAIL {e}"));
+    if qemu::is_running(&lib, &id) {
+        let _ = qemu::kill(&lib, &id);
+    }
+    if r.is_ok() {
+        println!("shared 3D works");
+    }
+    r
+}

@@ -13,6 +13,21 @@ pub enum Firmware {
     Bios,
 }
 
+/// How a machine gets its video (Ajustes › Vídeo e GPU).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuMode {
+    /// a simple virtual card (2D), drawn by QEMU
+    #[default]
+    Basic,
+    /// virgl: OpenGL inside the machine, drawn by this computer's GPU
+    Shared3d,
+    /// a whole GPU of this computer (VFIO); `gpu_device` says which
+    Dedicated,
+    /// a slice of a GPU (SR-IOV function or mediated device); `gpu_device` says which
+    Partitioned,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkMode {
@@ -128,6 +143,11 @@ pub struct Machine {
     #[serde(default)]
     pub nested: bool,
     #[serde(default)]
+    pub gpu: GpuMode,
+    /// the PCI address (or mdev path) for a dedicated or partitioned GPU
+    #[serde(default)]
+    pub gpu_device: Option<String>,
+    #[serde(default)]
     pub fullscreen_on_start: bool,
     #[serde(default)]
     pub snapshots: Vec<Snapshot>,
@@ -172,6 +192,8 @@ impl Machine {
             sound: true,
             microphone: false,
             nested: false,
+            gpu: GpuMode::Basic,
+            gpu_device: None,
             fullscreen_on_start: false,
             snapshots: vec![],
             current_snapshot: None,

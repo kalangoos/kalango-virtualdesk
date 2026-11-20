@@ -18,6 +18,7 @@ const SECTIONS: &[(&str, &str, &str)] = &[
     ("cpu", "hw", "Processor and memory"),
     ("disk", "hw", "Disks"),
     ("display", "hw", "Display"),
+    ("layers", "hw", "Video and GPU"),
     ("power", "hw", "Start-up"),
     ("network", "share", "Network"),
     ("usb", "share", "USB"),
@@ -167,6 +168,8 @@ fn mark(row: &gtk::Box, kind: &str, why: &str) {
             if let Some(title) = v.first_child().and_downcast::<gtk::Label>() {
                 v.remove(&title);
                 title.set_hexpand(false);
+                // next to the chip the title keeps its words (an ellipsized label shrinks to "…")
+                title.set_ellipsize(gtk::pango::EllipsizeMode::None);
                 let h = hbox(8, "");
                 h.append(&title);
                 h.append(&chip(&t, tok));
@@ -487,7 +490,13 @@ fn hardware(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     let r = setting_row(tr("Resolution"), tr("the machine's picture scales to the window"), None, Some(res.upcast_ref()));
     mark(&r, "nao", tr("the guest decides"));
     group_add(&g, &r);
-    group_add(&g, &setting_row(tr("Video card"), tr("virtio-vga · no 3D yet"), None, Some(label("virtio", "ka-valor").upcast_ref())));
+    let card = match m.gpu {
+        crate::model::GpuMode::Basic => ("virtio-vga", tr("2D")),
+        crate::model::GpuMode::Shared3d => ("virtio-vga-gl", tr("shared 3D (virgl)")),
+        crate::model::GpuMode::Dedicated => ("vfio-pci", tr("dedicated GPU")),
+        crate::model::GpuMode::Partitioned => ("vfio-pci", tr("partitioned GPU")),
+    };
+    group_add(&g, &setting_row(tr("Video card"), card.1, None, Some(label(card.0, "ka-valor").upcast_ref())));
     let fs = switch(m.fullscreen_on_start);
     let (u, pp) = (ui.clone(), p.clone());
     fs.connect_active_notify(move |s| {
@@ -539,6 +548,19 @@ fn hardware(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     );
     row2.append(&g);
     p.content.append(&row2);
+    // video and GPU (frame 17): the detection runs once, off the main thread
+    let setter: Rc<dyn Fn(Setting)> = {
+        let (u, pp) = (ui.clone(), p.clone());
+        Rc::new(move |s| {
+            set(&u, &pp, s);
+            build(&u, &pp);
+        })
+    };
+    super::gpu_page::section(ui, &p.content, m, setter, mark);
+    if super::gpu_page::host().is_none() {
+        let (u, pp) = (ui.clone(), p.clone());
+        super::gpu_page::detect_later(move || build(&u, &pp));
+    }
 }
 
 fn choose_iso(ui: &Rc<Ui>, p: &Rc<Page>, id: &str) {

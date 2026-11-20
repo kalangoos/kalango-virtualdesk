@@ -154,6 +154,8 @@ fn build(ui: &Rc<Ui>, m: &crate::model::Machine) -> Rc<Win> {
     tools.append(&folders);
     let integrate = tool_button("layers", tr("Integrate"), "text", false);
     tools.append(&integrate);
+    let ask = tool_button("spark", tr("Agent"), "accent_text", false);
+    tools.append(&ask);
     let clip = tool_button("clip", tr("Clipboard"), "accent_text", false);
     tools.append(&clip);
     tools.append(&group_separator());
@@ -316,6 +318,10 @@ fn build(ui: &Rc<Ui>, m: &crate::model::Machine) -> Rc<Win> {
     {
         let s = sheet.clone();
         close_sheet.connect_clicked(move |_| s.set_reveal_child(false));
+    }
+    {
+        let (u, id, ov) = (ui.clone(), m.id.clone(), body.clone());
+        ask.connect_clicked(move |_| super::agente::open(&u, &ov, Some(id.clone()), None));
     }
     {
         let (u, id, ov) = (ui.clone(), m.id.clone(), body.clone());
@@ -684,7 +690,12 @@ fn update(ui: &Rc<Ui>, w: &Rc<Win>) {
     let cpus = ui.host.borrow().cpus as f64;
     w.perf.set_text(&match st {
         RunState::Running => {
-            trf("CPU {c}% · memory {m}", &[("c", format!("{:.0}", r.cpu * cpus / m.cpus.max(1) as f64 * 100.0)), ("m", bytes_label(r.rss))])
+            let base =
+                trf("CPU {c}% · memory {m}", &[("c", format!("{:.0}", r.cpu * cpus / m.cpus.max(1) as f64 * 100.0)), ("m", bytes_label(r.rss))]);
+            match super::gpu_page::usage_text(ui, &m) {
+                Some(g) => format!("{base} · {g}"),
+                None => base,
+            }
         }
         RunState::Paused => trf("CPU 0% · {m} reserved", &[("m", bytes_label(r.rss))]),
         _ => String::new(),

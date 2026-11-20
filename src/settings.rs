@@ -4,7 +4,7 @@
 
 use crate::i18n::tr;
 use crate::library::{Host, Library};
-use crate::model::{Firmware, Machine, NetworkMode, PortForward, SharedFolder, UsbDevice};
+use crate::model::{Firmware, GpuMode, Machine, NetworkMode, PortForward, SharedFolder, UsbDevice};
 use crate::qemu;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -21,14 +21,27 @@ pub enum Setting {
     Clipboard(bool),
     Network(NetworkMode),
     AddForward(PortForward),
-    RemoveForward { proto: String, host: u16 },
+    RemoveForward {
+        proto: String,
+        host: u16,
+    },
     AddShared(SharedFolder),
     RemoveShared(String),
     SharedReadOnly(String, bool),
-    Usb { vendor: String, product: String, name: String, on: bool },
+    Usb {
+        vendor: String,
+        product: String,
+        name: String,
+        on: bool,
+    },
     Sound(bool),
     Microphone(bool),
-    GrowDisk { index: usize, gb: u64 },
+    GrowDisk {
+        index: usize,
+        gb: u64,
+    },
+    /// how the machine gets its video; the device for a dedicated or partitioned GPU
+    Gpu(GpuMode, Option<String>),
 }
 
 /// When a change takes effect.
@@ -82,6 +95,10 @@ pub fn apply(lib: &Library, host: &Host, id: &str, s: Setting) -> Result<Effect,
         Setting::AddShared(f) if !crate::model::valid_tag(&f.tag) || !std::path::Path::new(&f.path).is_dir() => {
             return Err(tr("That folder does not exist or its name is not valid.").into())
         }
+        Setting::Gpu(GpuMode::Shared3d, _) if host.render_node.is_none() => {
+            return Err(tr("This computer has no GPU render node (/dev/dri/renderD*).").into())
+        }
+        Setting::Gpu(GpuMode::Dedicated | GpuMode::Partitioned, None) => return Err(tr("Choose which GPU.").into()),
         Setting::AddForward(f) if m.forwards.iter().any(|x| x.proto == f.proto && x.host == f.host) => {
             return Err(tr("That port is already forwarded.").into())
         }
@@ -135,6 +152,10 @@ pub fn apply(lib: &Library, host: &Host, id: &str, s: Setting) -> Result<Effect,
         }
         Setting::Sound(b) => m.sound = b,
         Setting::Microphone(b) => m.microphone = b,
+        Setting::Gpu(mode, dev) => {
+            m.gpu = mode;
+            m.gpu_device = if matches!(mode, GpuMode::Dedicated | GpuMode::Partitioned) { dev } else { None };
+        }
         Setting::GrowDisk { index, gb } => {
             crate::library::resize_disk(&lib.disk_path(&m, &m.disks[index]), gb)?;
             m.disks[index].size_gb = gb;
@@ -174,6 +195,9 @@ pub fn pending(lib: &Library, m: &Machine) -> Vec<String> {
     }
     if was.shared != m.shared {
         out.push(tr("shared folders").to_string());
+    }
+    if was.gpu != m.gpu || was.gpu_device != m.gpu_device {
+        out.push(tr("video and GPU").to_string());
     }
     if was.sound != m.sound || was.microphone != m.microphone {
         out.push(tr("sound and microphone").to_string());

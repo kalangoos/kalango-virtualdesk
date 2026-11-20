@@ -280,16 +280,19 @@ fn update(ui: &Rc<Ui>, p: &Rc<Page>) {
                 *p.chart_cpu.borrow_mut() = l.hist.series(n, |r| r.cpu / mc);
                 *p.chart_mem.borrow_mut() = l.hist.series(n, |r| r.rss as f64 / (m.memory_mb as f64 * 1048576.0));
                 let r = l.hist.now();
-                p.now.set_text(&trf(
-                    "Now: CPU {c}% · memory {m} of {t} · disk {d} · network ↓ {n}",
-                    &[
-                        ("c", format!("{:.0}", r.cpu / mc * 100.0)),
-                        ("m", bytes_label(r.rss)),
-                        ("t", crate::model::memory_label(m.memory_mb)),
-                        ("d", rate_label(r.read_per_s + r.write_per_s)),
-                        ("n", r.net_rx_per_s.map(rate_label).unwrap_or_else(|| "—".into())),
-                    ],
-                ));
+                let gpu = super::gpu_page::usage_text(ui, &m).map(|g| format!(" · {g}")).unwrap_or_default();
+                p.now.set_text(
+                    &(trf(
+                        "Now: CPU {c}% · memory {m} of {t} · disk {d} · network ↓ {n}",
+                        &[
+                            ("c", format!("{:.0}", r.cpu / mc * 100.0)),
+                            ("m", bytes_label(r.rss)),
+                            ("t", crate::model::memory_label(m.memory_mb)),
+                            ("d", rate_label(r.read_per_s + r.write_per_s)),
+                            ("n", r.net_rx_per_s.map(rate_label).unwrap_or_else(|| "—".into())),
+                        ],
+                    ) + &gpu),
+                );
             }
         }
         None => {

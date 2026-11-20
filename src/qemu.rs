@@ -120,7 +120,25 @@ pub fn command_line(
         push(&["-device", &format!("usb-host,bus=xhci.0,vendorid=0x{v},productid=0x{p},id=usb-{v}-{p}")]);
     }
     // display: served by VNC on a Unix socket only this user can open; the app draws it
-    push(&["-vga", "none", "-device", "virtio-vga", "-display", "none", "-vnc", &format!("unix:{}", paths.vnc.display())]);
+    let vnc = format!("unix:{}", paths.vnc.display());
+    match (m.gpu, host.render_node.as_ref()) {
+        // shared 3D: virgl drawn by this computer's GPU off screen, still shown over VNC
+        (crate::model::GpuMode::Shared3d, Some(node)) => {
+            push(&["-vga", "none", "-device", "virtio-vga-gl", "-display", &format!("egl-headless,rendernode={}", node.display()), "-vnc", &vnc]);
+        }
+        _ => push(&["-vga", "none", "-device", "virtio-vga", "-display", "none", "-vnc", &vnc]),
+    }
+    // a dedicated GPU (already given to vfio-pci by kalangod) or a slice of one; the virtual card above stays for
+    // the window until the machine's own driver takes over
+    if matches!(m.gpu, crate::model::GpuMode::Dedicated | crate::model::GpuMode::Partitioned) {
+        if let Some(dev) = &m.gpu_device {
+            if dev.starts_with('/') {
+                push(&["-device", &format!("vfio-pci,sysfsdev={dev}")]);
+            } else {
+                push(&["-device", &format!("vfio-pci,host={dev},multifunction=on")]);
+            }
+        }
+    }
     // the vsock for the integrated mode (programs of the machine as windows here). Present from the start: q35's
     // root bus cannot take it later
     if host.vsock {
@@ -290,6 +308,19 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
             notices.push(trf("Shared folder {p} does not exist and was left out.", &[("p", s.path.clone())]));
         }
     }
+    // a dedicated GPU must already belong to vfio-pci (kalangod does that, with approval); else QEMU fails late
+    if m.gpu == crate::model::GpuMode::Dedicated {
+        let dev = m.gpu_device.clone().unwrap_or_default();
+        let driver = std::fs::read_link(format!("/sys/bus/pci/devices/{dev}/driver"))
+            .ok()
+            .and_then(|l| l.file_name().map(|n| n.to_string_lossy().to_string()));
+        if driver.as_deref() != Some("vfio-pci") {
+            return Err(trf(
+                "The GPU {d} is not given to virtual machines yet (driver vfio-pci): ask for it in Ajustes › Vídeo e GPU.",
+                &[("d", dev)],
+            ));
+        }
+    }
     let args = command_line(m, lib, host, &paths, opts, &usb, host_audio());
     let out = Command::new(QEMU).args(&args).output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
     // what the machine started with: settings changed later apply at the next start (see settings::pending)
@@ -457,7 +488,12 @@ pub fn screenshot(lib: &Library, id: &str, to: &Path) -> Result<(), String> {
     if let Some(p) = to.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    qmp(lib, id)?.execute("screendump", Some(json!({ "filename": to.display().to_string(), "format": "png" }))).map(|_| ())
+    match qmp(lib, id)?.execute("screendump", Some(json!({ "filename": to.display().to_string(), "format": "png" }))) {
+        Ok(_) => Ok(()),
+        // a GL card (shared 3D) has no surface for screendump: one frame over VNC instead
+        Err(e) if e.contains("no surface") => crate::vnc::grab_png(&run_paths(lib, id).vnc, to),
+        Err(e) => Err(e),
+    }
 }
 
 /// Snapshot errors in words people understand.
@@ -690,6 +726,7 @@ mod tests {
             swtpm: false,
             free_bytes: 0,
             vsock: true,
+            render_node: Some("/dev/dri/renderD128".into()),
         }
     }
 
@@ -719,6 +756,10 @@ mod tests {
         assert!(a.contains("hostfwd=tcp::2222-:22"));
         assert!(a.contains("usb-host,bus=xhci.0,vendorid=0x0781,productid=0x5581"));
         assert!(a.contains("-display none -vnc unix:"));
+        let mut g = m.clone();
+        g.gpu = crate::model::GpuMode::Shared3d;
+        let b = args(&g, &host());
+        assert!(b.contains("-device virtio-vga-gl -display egl-headless,rendernode=/dev/dri/renderD128 -vnc unix:"), "{b}");
         assert!(a.contains(&format!("vhost-vsock-pci,guest-cid={},id=vsock0", crate::integrated::cid("lab"))));
         assert!(a.contains("qemu-vdagent,id=vdagent0,clipboard=on") && a.contains("name=com.redhat.spice.0,id=vdport0"));
         assert!(a.contains("mount_tag=raiz,security_model=none,id=fs0,readonly=on"));

@@ -218,3 +218,25 @@ tooltip label { color: @k_text; font-size: 12px; }
 /* a system's mark (Simple Icons, CC0): the brand colour on a neutral light tile, in both themes */
 .ka-logo { background: @k_knob; border: 1px solid @k_border; border-radius: 6px; }
 .ka-logo.pequeno { border-radius: 4px; }
+/* Pedir ao agente (frames 22–24) */
+.ka-painel-agente { background: @k_surface; border: 1px solid @k_border; border-radius: 8px; }
+.ka-painel-agente-topo { padding: 12px 14px 10px 12px; }
+.ka-painel-agente-corpo { padding: 4px 20px 16px 20px; }
+.ka-painel-agente-pe { padding: 12px 20px 16px 20px; border-top: 1px solid @k_border; }
+.ka-bolha-pedido { background: @k_control; border-radius: 6px; padding: 8px 12px; margin-top: 10px; }
+.ka-passo-agente { border: 1px solid @k_border; border-radius: 6px; padding: 10px 12px; }
+.ka-passo-agente.agora { background: alpha(@k_accent, 0.08); }
+.ka-passo-num { background: @k_control; border-radius: 99px; min-width: 22px; min-height: 22px; }
+.ka-passo-num.feito { background: alpha(@k_teal, 0.18); }
+.ka-passo-numero { font-size: 11px; font-weight: 600; color: @k_text2; }
+.ka-saida-agente { background: @k_scrim; border-radius: 4px; padding: 10px; }
+.ka-mono-fraco { font-family: monospace; font-size: 11px; color: @k_text2; }
+.ka-limites-agente { background: @k_sunken; border-radius: 6px; padding: 10px 12px; }
+.ka-sugestao.tom-gold { background: alpha(@k_gold, 0.08); border-color: alpha(@k_gold, 0.35); }
+.ka-sugestao.tom-gold .ka-sugestao-icone { background: alpha(@k_gold, 0.18); }
+.ka-sugestao.tom-blue { background: alpha(@k_blue, 0.08); border-color: alpha(@k_blue, 0.35); }
+.ka-sugestao.tom-blue .ka-sugestao-icone { background: alpha(@k_blue, 0.18); }
+.ka-resultado-agente { background: @k_surface; border: 1px solid @k_border; border-radius: 6px; padding: 14px 16px 14px 14px; }
+.ka-resultado-icone { border-radius: 99px; min-width: 32px; min-height: 32px; }
+.ka-resultado-icone.cor-teal { background: alpha(@k_teal, 0.16); }
+.ka-resultado-icone.cor-red { background: alpha(@k_red, 0.16); }

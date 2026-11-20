@@ -565,3 +565,81 @@ mod tests {
         assert_eq!(c.rgba, vec![30, 20, 10, 255, 3, 2, 1, 0]);
     }
 }
+
+/// Writes RGBA pixels as a PNG (no extra crate: zlib from flate2 and a CRC table).
+pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for b in data {
+            c ^= *b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend(crc(&body).to_be_bytes());
+    }
+    if rgba.len() < (w * h * 4) as usize {
+        return Err("short frame".into());
+    }
+    let mut raw = Vec::with_capacity(((w * 4 + 1) * h) as usize);
+    for row in rgba.chunks((w * 4) as usize).take(h as usize) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(&raw).map_err(|e| e.to_string())?;
+    let data = z.finish().map_err(|e| e.to_string())?;
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = vec![];
+    ihdr.extend(w.to_be_bytes());
+    ihdr.extend(h.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &data);
+    chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out).map_err(|e| e.to_string())
+}
+
+/// One frame of a machine's screen through its VNC socket, as a PNG (for GL cards, where QEMU's screendump has no
+/// surface).
+pub fn grab_png(sock: &Path, to: &Path) -> Result<(), String> {
+    let s = connect(sock)?;
+    let mut serial = 0;
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        serial = wait_frame(&s.shared, serial, Duration::from_millis(500));
+        let g = s.shared.0.lock().unwrap();
+        if serial > 0 && !g.pixels.is_empty() {
+            // B8G8R8X8 → RGBA
+            let rgba: Vec<u8> = g.pixels.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            let r = write_png(to, g.width, g.height, &rgba);
+            drop(g);
+            s.sender.close();
+            return r;
+        }
+    }
+    s.sender.close();
+    Err("no frame".into())
+}
+
+#[cfg(test)]
+mod png_tests {
+    #[test]
+    fn a_png_gdk_can_read() {
+        let p = std::env::temp_dir().join(format!("kvd-png-{}.png", std::process::id()));
+        super::write_png(&p, 2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(&b[1..4], b"PNG");
+        let t = gtk::gdk::Texture::from_filename(&p).expect("valid PNG");
+        assert_eq!((gtk::prelude::TextureExt::width(&t), gtk::prelude::TextureExt::height(&t)), (2, 1));
+        let _ = std::fs::remove_file(&p);
+    }
+}

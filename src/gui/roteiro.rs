@@ -171,6 +171,71 @@ pub fn run(ui: &Rc<Ui>, file: PathBuf) {
                         }
                     }
                 }
+                // types a request into the agent's open panel and sends it
+                "escrever-agente" => {
+                    fn find_entry(w: &gtk::Widget, inside: bool) -> Option<gtk::Entry> {
+                        let inside = inside || w.has_css_class("ka-painel-agente");
+                        if inside {
+                            if let Some(e) = w.downcast_ref::<gtk::Entry>() {
+                                return Some(e.clone());
+                            }
+                        }
+                        let mut c = w.first_child();
+                        while let Some(x) = c {
+                            if let Some(e) = find_entry(&x, inside) {
+                                return Some(e);
+                            }
+                            c = x.next_sibling();
+                        }
+                        None
+                    }
+                    // no panel open: the library's "Buscar ou pedir" field
+                    match windows(&ui).iter().find_map(|w| find_entry(w.upcast_ref(), false)).or_else(|| Some(ui.search.clone())) {
+                        Some(e) => {
+                            e.set_text(rest);
+                            e.emit_activate();
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                // approves every step the agent asks for, until a text shows: `aprovar-ate 300 terminou`
+                "aprovar-ate" => {
+                    let (secs, want) = rest.split_once(' ').unwrap_or(("120", rest));
+                    let mut ok = false;
+                    for _ in 0..secs.parse::<u64>().unwrap_or(120) * 4 {
+                        if windows(&ui).iter().any(|w| texts(w.upcast_ref()).iter().any(|t| t.contains(want))) {
+                            ok = true;
+                            break;
+                        }
+                        let label = crate::i18n::tr("Approve the next");
+                        if let Some(b) = windows(&ui)
+                            .iter()
+                            .find_map(|w| find_button_in(w.upcast_ref(), label, false))
+                            .and_then(|b| b.downcast::<gtk::Button>().ok())
+                        {
+                            if b.is_visible() && b.is_sensitive() {
+                                eprintln!("roteiro:   aprova um passo");
+                                b.emit_clicked();
+                            }
+                        }
+                        glib::timeout_future(std::time::Duration::from_millis(250)).await;
+                    }
+                    ok
+                }
+                // waits (up to N seconds) until some window shows a text: `esperar-texto 120 espera você`
+                "esperar-texto" => {
+                    let (secs, want) = rest.split_once(' ').unwrap_or(("60", rest));
+                    let mut ok = false;
+                    for _ in 0..secs.parse::<u64>().unwrap_or(60) * 4 {
+                        if windows(&ui).iter().any(|w| texts(w.upcast_ref()).iter().any(|t| t.contains(want))) {
+                            ok = true;
+                            break;
+                        }
+                        glib::timeout_future(std::time::Duration::from_millis(250)).await;
+                    }
+                    ok
+                }
                 "esperar" => {
                     glib::timeout_future(std::time::Duration::from_millis(rest.parse().unwrap_or(1000))).await;
                     true

@@ -5,8 +5,10 @@
 //! The machines live in [`crate::library`]; their run state is polled once a second on a worker thread (pid files,
 //! QMP, /proc) so the windows never wait on a machine.
 
+pub mod agente;
 pub mod apps;
 pub mod display;
+pub mod gpu_page;
 pub mod icons;
 pub mod integrado;
 pub mod library_page;
@@ -123,6 +125,8 @@ pub struct Ui {
     pub vm_windows: RefCell<HashMap<String, gtk::Window>>,
     /// machines in integrated mode
     pub integrated: RefCell<HashMap<String, Rc<integrado::Session>>>,
+    /// what the agent did in this session ("Feito pelo agente")
+    pub agent_results: RefCell<Vec<agente::AgentResult>>,
     rail: RefCell<Vec<(String, gtk::Button)>>,
     page: RefCell<String>,
     layout: Cell<Layout>,
@@ -773,6 +777,7 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
     let lib = Library::open_default();
     let host = Host::detect(&lib);
     let machines = lib.list();
+    let results = agente::load_results(&lib);
     let ui = Rc::new(Ui {
         app: app.clone(),
         window: window.clone(),
@@ -787,6 +792,7 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         editing: RefCell::new(None),
         vm_windows: RefCell::new(HashMap::new()),
         integrated: RefCell::new(HashMap::new()),
+        agent_results: RefCell::new(results),
         rail: RefCell::new(vec![]),
         page: RefCell::new(String::new()),
         layout: Cell::new(layout_for(w)),
@@ -841,7 +847,13 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
                     u.go("maquinas");
                     u.changed(Change::Selection);
                 }
-                None => u.toast(&trf("No machine called “{t}”.", &[("t", text)]), None),
+                // not a machine: a request for the agent
+                None => {
+                    let request = e.text().trim().to_string();
+                    e.set_text("");
+                    u.go("maquinas");
+                    agente::open(&u, &u.overlay, None, Some(request));
+                }
             }
         });
     }

@@ -85,3 +85,17 @@ do que ficou de fora estão em [`PROVENIENCIA.md`](PROVENIENCIA.md).
 Os dados ficam em `$XDG_DATA_HOME/kalango/virtualdesk/maquinas/<id>/` (disco, `machine.json`, variáveis UEFI,
 miniaturas) e o estado de execução em `$XDG_RUNTIME_DIR/kalango-virtualdesk/<id>/` (sockets QMP e VNC).
 `KALANGO_VIRTUALDESK_DIR` troca a pasta (testes e capturas usam `target/`).
+
+## Agentes, MCP e GPU
+
+- **Ferramentas `vm.*`** (`src/tools.rs`): `kalango-virtualdesk ferramenta NOME JSON` faz o trabalho; o kalangod
+  (`crates/kalangod/src/tools/maquinas.rs` no KalangoOS) expõe as ferramentas por MCP, pede aprovação conforme
+  Ajustes › O que os agentes podem fazer (`--aprovacao`) e registra tudo na linha do tempo com o inverso.
+- **Pedir ao agente** (`src/agent.rs`, `src/gui/agente.rs`): o motor `kalango-agente --json --autonomia=sempre`
+  (LFM3 local); cada passo que muda algo espera "Aprovar o próximo" no painel. "Feito pelo agente" fica em
+  `agente-resultados.json` na pasta das máquinas; Desfazer chama `linha_do_tempo.desfazer` no kalangod.
+- **Vídeo e GPU** (`src/gpu.rs`, `src/gui/gpu_page.rs`): 2D (`virtio-vga`), 3D compartilhado (virgl:
+  `virtio-vga-gl` + `-display egl-headless,rendernode=…`, ainda mostrado por VNC; a captura de tela cai para um
+  quadro do VNC porque o `screendump` não tem superfície GL), dedicada (VFIO; a GPU precisa estar no `vfio-pci`, o
+  que o kalangod faz com `gpu.vfio_reservar`, nunca para a GPU que mostra a tela) e particionada (SR-IOV/mdev,
+  detectada). Venus (Vulkan) precisa do QEMU 9.2.

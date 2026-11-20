@@ -1,7 +1,9 @@
 // callbacks of the windows are boxed closures with long types; naming each one adds nothing
 #![allow(clippy::type_complexity)]
 
+mod agent;
 mod catalog;
+mod gpu;
 mod guest;
 mod gui;
 mod i18n;
@@ -28,6 +30,16 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         };
         return match selftest::integrated(std::path::Path::new(dir), std::path::Path::new(iso)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
+    if args.get(1).map(String::as_str) == Some("--testar-gpu") {
+        let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --testar-gpu <pasta> <imagem.iso>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::gpu(std::path::Path::new(dir), std::path::Path::new(iso)) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(_) => std::process::ExitCode::FAILURE,
         };
