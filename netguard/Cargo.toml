@@ -1,0 +1,14 @@
+[package]
+name = "kalango-netguard"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Kalango VirtualDesk: keeps a machine with \"internet only\" network out of this computer and its home network"
+publish = false
+
+# loaded into the machine's QEMU process with LD_PRELOAD (cdylib); the rlib is for the tests
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = "0.2"

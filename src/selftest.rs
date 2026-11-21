@@ -491,7 +491,9 @@ fn settings_steps(lib: &Library, host: &Host, id: &str, iso: &Path) -> Result<()
     step("restart to apply", qemu::restart_with_new_settings(lib, &lib.load(id)?, host, Duration::from_secs(5)).map(|_| String::new()))?;
     let cl = cmdline(lib, id);
     check("BIOS: no UEFI firmware", !cl.contains("pflash"), String::new())?;
-    check("no network card", cl.contains("-nic none"), String::new())?;
+    check("no network: restricted", cl.contains("restrict=on"), String::new())?;
+    let net = qemu::monitor(lib, id, "info network").unwrap_or_default();
+    check("no network: cable unplugged", net.contains("link down") || net.contains("link_down"), net.trim().replace('\n', " | "))?;
     let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
     step("boots with BIOS", wait_screen(&s, Duration::from_secs(60)))?;
     s.sender.close();
@@ -643,4 +645,127 @@ pub fn gpu(dir: &Path, iso: &Path) -> Result<(), String> {
         println!("shared 3D works");
     }
     r
+}
+
+/// `kalango-virtualdesk --testar-rede <pasta> <imagem.iso>`: the three network modes on a real machine, probed from
+/// inside the guest. A server on this computer (on every address) is reached from the machine with NAT — the control,
+/// so the probe is known to work — and refused with "internet only" and with no network; the internet answers with
+/// "internet only" (DNS and HTTPS). The machine changes mode by loading the same snapshot with memory, which also
+/// checks that the mode never changes the machine's devices.
+pub fn network(dir: &Path, iso: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let iso = &std::fs::canonicalize(iso).map_err(|e| e.to_string())?;
+    let lib = Library::at(dir.join("maquinas"));
+    let host = Host::detect(&lib);
+    step("guard library", host.netguard.as_ref().map(|p| p.display().to_string()).ok_or_else(|| "libkalango_netguard.so not found".to_string()))?;
+    // a server on every address of this computer: what the machine must not reach unless its network is NAT
+    let server = std::net::TcpListener::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let port = server.local_addr().map_err(|e| e.to_string())?.port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut c in server.incoming().flatten() {
+            let mut b = [0u8; 1024];
+            let _ = c.read(&mut b);
+            let _ = c.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nkalango");
+        }
+    });
+    let mut m = Machine::new("", "Rede");
+    m.memory_mb = 512;
+    m.disks[0].size_gb = 1;
+    m.cdrom = Some(iso.display().to_string());
+    m.boot_cd_first = true;
+    m.sound = false;
+    let m = lib.create(m)?;
+    let id = m.id.clone();
+    let r = network_steps(&lib, &host, &id, port).inspect_err(|e| println!("FAIL {e}"));
+    if qemu::is_running(&lib, &id) {
+        let _ = qemu::kill(&lib, &id);
+    }
+    let _ = lib.delete(&id);
+    r
+}
+
+/// This computer's own IPv4 addresses (not loopback) and its default gateway (the home router).
+fn host_lan() -> (Vec<String>, Option<String>) {
+    let run = |a: &[&str]| std::process::Command::new("ip").args(a).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let addrs = run(&["-o", "-4", "addr", "show", "scope", "global"])
+        .lines()
+        .filter_map(|l| l.split_whitespace().skip_while(|w| *w != "inet").nth(1).and_then(|a| a.split('/').next()).map(String::from))
+        .collect();
+    let gw = run(&["route", "show", "default"]).split_whitespace().skip_while(|w| *w != "via").nth(1).map(String::from);
+    (addrs, gw)
+}
+
+fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), String> {
+    use crate::model::NetworkMode;
+    use crate::settings::{apply, Setting as S};
+    let check = |name: &str, ok: bool, detail: String| step(name, if ok { Ok(detail) } else { Err(detail) });
+    let (addrs, gw) = host_lan();
+    step("this computer", Ok(format!("{} · gateway {}", addrs.join(", "), gw.clone().unwrap_or_default())))?;
+    // what the machine tries: this computer as the machine sees it (10.0.2.2 = this computer's 127.0.0.1), each
+    // address of this computer, the router, cloud metadata, a private range and 0.0.0.0
+    let mut local: Vec<String> = vec![format!("http://10.0.2.2:{port}/")];
+    local.extend(addrs.iter().map(|a| format!("http://{a}:{port}/")));
+    // (0.0.0.0 never leaves the guest; it is here in case a guest routes it out)
+    let others: Vec<String> = gw
+        .iter()
+        .map(|g| format!("http://{g}/"))
+        .chain(["http://169.254.169.254/".to_string(), "http://10.0.0.1/".to_string(), format!("http://0.0.0.0:{port}/")])
+        .collect();
+    let fetch = |url: &str| -> Result<String, String> {
+        guest(lib, id, &format!("timeout 8 wget -q -T 6 -O - '{url}' 2>&1; echo \" rc=$?\"")).map(|(_, o)| o)
+    };
+    let reached = |out: &str| out.contains("kalango") || out.contains("server returned error") || out.contains("refused");
+    let internet = |what: &str| -> Result<(), String> {
+        let out = fetch("https://example.com/")?;
+        check(&format!("{what}: the internet answers (DNS + HTTPS)"), out.contains("Example Domain"), out.chars().take(80).collect())
+    };
+
+    // 1. NAT: the control
+    qemu::start(lib, &lib.load(id)?, host, Default::default())?;
+    step("guest agent (NAT)", alpine_agent(lib, id).map(|_| String::new()))?;
+    for u in &local {
+        let out = fetch(u)?;
+        check(&format!("NAT reaches {u}"), reached(&out), out.chars().take(80).collect())?;
+    }
+    internet("NAT")?;
+    let tag = lib.load(id)?.next_snapshot_tag();
+    let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
+    check("snapshot with memory", mem, String::new())?;
+    let mut mm = lib.load(id)?;
+    mm.snapshots.push(Snapshot { tag: tag.clone(), name: "rede".into(), parent: None, created: crate::model::now(), with_memory: true, description: String::new() });
+    lib.save(&mm)?;
+    qemu::kill(lib, id)?;
+
+    // 2. internet only: the same snapshot, the guard in QEMU
+    apply(lib, host, id, S::Network(NetworkMode::InternetOnly))?;
+    let t0 = Instant::now();
+    qemu::snapshot_load(lib, &lib.load(id)?, host, &tag, true)?;
+    step("snapshot loads with internet only", Ok(format!("{} ms", t0.elapsed().as_millis())))?;
+    let pid = qemu::running_pid(lib, id).ok_or("not running")?;
+    check("the guard is in QEMU", qemu::guard_loaded(pid, host.netguard.as_ref().unwrap()), pid.to_string())?;
+    for u in local.iter().chain(&others) {
+        let out = fetch(u)?;
+        check(&format!("internet only refuses {u}"), !reached(&out) && out.contains("unreachable"), out.chars().take(80).collect())?;
+    }
+    internet("internet only")?;
+    let log = std::fs::read_to_string(qemu::run_paths(lib, id).dir.join("rede-bloqueada.log")).unwrap_or_default();
+    check("refusals are logged", log.lines().count() >= local.len(), format!("{} lines", log.lines().count()))?;
+    qemu::kill(lib, id)?;
+
+    // 3. no network: the same snapshot, the cable unplugged and QEMU's network restricted
+    apply(lib, host, id, S::Network(NetworkMode::None))?;
+    qemu::snapshot_load(lib, &lib.load(id)?, host, &tag, true)?;
+    let (_, carrier) = guest(lib, id, "cat /sys/class/net/eth0/carrier")?;
+    check("no network: no carrier", carrier == "0", carrier)?;
+    let _ = guest(lib, id, "ip link set eth0 up; udhcpc -i eth0 -q -n -t 2 >/dev/null 2>&1");
+    for u in local.iter().chain(["https://example.com/".to_string()].iter()) {
+        let out = fetch(u)?;
+        check(&format!("no network refuses {u}"), !reached(&out) && !out.contains("Example Domain"), out.chars().take(80).collect())?;
+    }
+    qemu::kill(lib, id)?;
+    println!("all network modes checked");
+    Ok(())
 }

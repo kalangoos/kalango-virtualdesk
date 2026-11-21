@@ -66,6 +66,16 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
+    if args.get(1).map(String::as_str) == Some("--testar-rede") {
+        let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --testar-rede <pasta> <imagem.iso>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::network(std::path::Path::new(dir), std::path::Path::new(iso)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     if args.get(1).map(String::as_str) == Some("--selftest") {
         let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
             eprintln!("uso: kalango-virtualdesk --selftest <pasta> <imagem.iso>");

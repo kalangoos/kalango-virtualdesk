@@ -221,10 +221,12 @@ fn caller() -> String {
 pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String> {
     let t = find(name).ok_or_else(|| trf("unknown tool: {name}", &[("name", name.to_string())]))?;
     // a disposable sandbox copy (made by vm.clonar, which asked when the agent got it): what the agent does inside it,
-    // and turning it off or deleting it at the end, does not ask again. Nothing of the person's is in it.
+    // and turning it off or deleting it at the end, does not ask again. Nothing of the person's is in it — so what
+    // would change that still follows the person's choices: sharing a folder of theirs into it, and opening its
+    // network wider than it was made with (from "internet only" to the home network, or from none to any).
     if name != "vm.clonar" && args.get("id").is_some() {
         if let Ok(m) = machine(&Library::open_default(), args) {
-            if m.sandbox_of.is_some() {
+            if m.sandbox_of.is_some() && !widens_sandbox(&m, name, args) {
                 return Ok((false, String::new()));
             }
         }
@@ -242,6 +244,18 @@ pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String
             (!seen, if seen { String::new() } else { tr("the first time this program asks for it").to_string() })
         }
     })
+}
+
+/// Whether a call would bring the person's things into a sandbox copy, or open its network wider.
+fn widens_sandbox(m: &Machine, name: &str, args: &Value) -> bool {
+    match name {
+        "vm.pastas" => args["acao"].as_str() == Some("compartilhar"),
+        "vm.ajustes" => args["rede"]
+            .as_str()
+            // an unknown word is refused by the call itself; asking first costs nothing
+            .is_some_and(|w| NetworkMode::from_word(w).is_none_or(|n| n.openness() > m.network.openness())),
+        _ => false,
+    }
 }
 
 /// After an approved call ran, "the first time" is over for this caller.
@@ -308,7 +322,7 @@ fn describe(lib: &Library, m: &Machine) -> Value {
     json!({
         "id": m.id, "nome": m.name, "sistema": m.os, "estado": state_word(lib, m),
         "cpus": m.cpus, "memoria_mb": m.memory_mb, "disco_gb": m.disks.first().map(|d| d.size_gb),
-        "rede": if m.network == NetworkMode::Nat { "nat" } else { "nenhuma" },
+        "rede": m.network.word(),
         "area_de_transferencia": m.clipboard, "som": m.sound, "microfone": m.microphone, "aninhada": m.nested,
         "cd": m.cdrom, "pastas": m.shared.iter().map(|f| json!({"caminho": f.path, "etiqueta": f.tag, "somente_leitura": f.read_only})).collect::<Vec<_>>(),
         "snapshots": m.snapshots.iter().map(|s| json!({"tag": s.tag, "nome": s.name, "com_memoria": s.with_memory, "criado": s.created})).collect::<Vec<_>>(),
@@ -506,11 +520,24 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
         return Err(tr("Turn the template machine off before copying it.").into());
     }
     let name = a["nome"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| format!("sandbox-{}", &crate::model::now().to_string()[6..]));
+    // the network: the internet only unless asked otherwise — a sandbox runs code an agent chose, and must not reach
+    // the person's home network or this computer's own services. The card is the same in every mode, so the
+    // template's snapshot with memory loads whatever the mode is
+    let network = match a["rede"].as_str().filter(|w| !w.is_empty()) {
+        Some(w) => NetworkMode::from_word(w).ok_or_else(|| tr("rede: nat, internet or nenhuma").to_string())?,
+        None => NetworkMode::InternetOnly,
+    };
+    if network == NetworkMode::InternetOnly && host.netguard.is_none() {
+        return Err(tr("The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.").into());
+    }
     let mut m = lib.clone_machine(&src, &name)?;
     m.sandbox_of = Some(src.id.clone());
     m.shared.clear(); // no folder of the person goes along
-    // the devices stay as in the snapshot (restoring memory needs the same machine); "no network" unplugs the card
-    let unplug = a["rede"].as_str() == Some("nenhuma");
+    m.network = network;
+    if network != NetworkMode::Nat {
+        // nothing of the copy listens on the home network either
+        m.forwards.clear();
+    }
     lib.save(&m)?;
     let copied_ms = t0.elapsed().as_millis() as u64;
     let mut started = false;
@@ -529,21 +556,14 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
             let _ = lib.delete(&m.id);
             return Err(e);
         }
-        if unplug && m.network == NetworkMode::Nat {
-            let mut q = qemu::qmp(lib, &m.id)?;
-            q.execute("set_link", Some(json!({"name": "net0", "up": false})))?;
-        }
         let mut mm = lib.load(&m.id)?;
         mm.current_snapshot = Some(snap.tag.clone());
         mm.last_run = Some(crate::model::now());
         lib.save(&mm)?;
         started = true;
-    } else if unplug {
-        m.network = NetworkMode::None;
-        lib.save(&m)?;
     }
     Ok(Out {
-        value: json!({ "id": m.id, "modelo": src.id, "ligada": started, "copia_ms": copied_ms, "pronta_ms": t0.elapsed().as_millis() as u64 }),
+        value: json!({ "id": m.id, "modelo": src.id, "ligada": started, "rede": network.word(), "copia_ms": copied_ms, "pronta_ms": t0.elapsed().as_millis() as u64 }),
         summary: trf("disposable copy {n} of {t}", &[("n", m.name.clone()), ("t", src.name.clone())]),
         inverse: None,
     })
@@ -657,12 +677,8 @@ fn adjust(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
         changes.push(("tela_cheia_ao_abrir".into(), Setting::FullscreenOnStart(v), json!(m.fullscreen_on_start)));
     }
     if let Some(r) = a["rede"].as_str() {
-        let n = match r {
-            "nat" => NetworkMode::Nat,
-            "nenhuma" => NetworkMode::None,
-            _ => return Err(tr("rede: nat or nenhuma").into()),
-        };
-        changes.push(("rede".into(), Setting::Network(n), json!(if m.network == NetworkMode::Nat { "nat" } else { "nenhuma" })));
+        let n = NetworkMode::from_word(r).ok_or_else(|| tr("rede: nat, internet or nenhuma").to_string())?;
+        changes.push(("rede".into(), Setting::Network(n), json!(m.network.word())));
     }
     if let Some(c) = a.get("cd").filter(|c| !c.is_null()) {
         let iso = c
@@ -818,7 +834,7 @@ pub fn schema(name: &str) -> Value {
         ),
         "vm.ligar" | "vm.pausar" | "vm.continuar" | "vm.apagar" | "vm.captura_de_tela" => p(json!({"id": id}), &["id"]),
         "vm.clonar" => p(
-            json!({"id": id, "nome": {"type": "string"}, "snapshot": {"type": "string", "description": "tag or name of the snapshot to start from"}, "rede": {"type": "string", "enum": ["nat", "nenhuma"]}}),
+            json!({"id": id, "nome": {"type": "string"}, "snapshot": {"type": "string", "description": "tag or name of the snapshot to start from"}, "rede": {"type": "string", "enum": ["nat", "internet", "nenhuma"], "description": "nat: internet and the home network; internet: the internet only; nenhuma: no network"}}),
             &["id"],
         ),
         "vm.desligar" => p(json!({"id": id, "forcar": {"type": "boolean"}, "espera_s": {"type": "integer", "minimum": 1, "maximum": 300}}), &["id"]),
@@ -827,7 +843,7 @@ pub fn schema(name: &str) -> Value {
             &["id", "acao"],
         ),
         "vm.ajustes" => p(
-            json!({"id": id, "cpus": {"type": "integer", "minimum": 1}, "memoria_mb": {"type": "integer", "minimum": 256}, "aninhada": {"type": "boolean"}, "area_de_transferencia": {"type": "boolean"}, "som": {"type": "boolean"}, "microfone": {"type": "boolean"}, "tela_cheia_ao_abrir": {"type": "boolean"}, "rede": {"type": "string", "enum": ["nat", "nenhuma"]}, "cd": {"type": "string", "description": "ISO path; empty ejects"}, "novo_nome": {"type": "string"}}),
+            json!({"id": id, "cpus": {"type": "integer", "minimum": 1}, "memoria_mb": {"type": "integer", "minimum": 256}, "aninhada": {"type": "boolean"}, "area_de_transferencia": {"type": "boolean"}, "som": {"type": "boolean"}, "microfone": {"type": "boolean"}, "tela_cheia_ao_abrir": {"type": "boolean"}, "rede": {"type": "string", "enum": ["nat", "internet", "nenhuma"], "description": "nat: internet and the home network; internet: the internet only; nenhuma: no network"}, "cd": {"type": "string", "description": "ISO path; empty ejects"}, "novo_nome": {"type": "string"}}),
             &["id"],
         ),
         "vm.pastas" => p(
@@ -933,6 +949,20 @@ mod tests {
         for t in ["vm.executar", "vm.copiar_arquivo", "vm.desligar", "vm.apagar"] {
             assert!(!needs_approval(t, &json!({"id": "caixa-1"})).unwrap().0, "{t} on a sandbox copy");
         }
+        // …but bringing the person's folders in, or opening its network wider, follows the person's choices
+        sand.network = NetworkMode::InternetOnly;
+        lib.save(&sand).unwrap();
+        set_ask("ajustes", Ask::Always).unwrap();
+        assert!(needs_approval("vm.pastas", &json!({"id": "caixa-1", "acao": "compartilhar", "caminho": "/tmp"})).unwrap().0);
+        assert!(!needs_approval("vm.pastas", &json!({"id": "caixa-1", "acao": "parar", "etiqueta": "x"})).unwrap().0);
+        assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "nat"})).unwrap().0, "internet only → home network");
+        assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "casa"})).unwrap().0);
+        assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "wifi"})).unwrap().0);
+        assert!(!needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "nenhuma"})).unwrap().0, "closing it is fine");
+        assert!(!needs_approval("vm.ajustes", &json!({"id": "caixa-1", "cpus": 2})).unwrap().0);
+        sand.network = NetworkMode::None;
+        lib.save(&sand).unwrap();
+        assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "internet"})).unwrap().0, "none → internet");
         assert!(needs_approval("vm.executar", &json!({"id": "minha"})).unwrap().0, "the person's own machine still asks");
         assert!(needs_approval("vm.apagar", &json!({"id": "minha"})).unwrap().0);
         let _ = std::fs::remove_dir_all(&d);

@@ -103,17 +103,21 @@ pub fn command_line(
     }
     push(&["-drive", &cd]);
     push(&["-device", &format!("ide-cd,drive=cd0,bus=ide.1,id=cdrom0{}", if cd_first { ",bootindex=1" } else { ",bootindex=3" })]);
-    // network
+    // network: the same card in every mode, so a snapshot with memory loads whatever the mode is now. What changes is
+    // what QEMU's user network lets through: everything (NAT), the internet only (kalango-netguard, loaded by
+    // `start`; forwarded ports listen on this computer only, never on the home network) or nothing (restrict=on, and
+    // the cable unplugged by `enforce_network`)
+    let mut nic = String::from("user,id=net0,model=virtio-net-pci");
     match m.network {
-        NetworkMode::Nat => {
-            let mut nic = String::from("user,id=net0,model=virtio-net-pci");
+        NetworkMode::Nat | NetworkMode::InternetOnly => {
+            let bind = if m.network == NetworkMode::InternetOnly { "127.0.0.1" } else { "" };
             for f in &m.forwards {
-                nic.push_str(&format!(",hostfwd={}::{}-:{}", if f.proto == "udp" { "udp" } else { "tcp" }, f.host, f.guest));
+                nic.push_str(&format!(",hostfwd={}:{bind}:{}-:{}", if f.proto == "udp" { "udp" } else { "tcp" }, f.host, f.guest));
             }
-            push(&["-nic", &nic]);
         }
-        NetworkMode::None => push(&["-nic", "none"]),
+        NetworkMode::None => nic.push_str(",restrict=on"),
     }
+    push(&["-nic", &nic]);
     // USB: the tablet gives an absolute pointer (the mouse goes where the window says, no capture needed)
     push(&["-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0"]);
     for (v, p) in usb_present {
@@ -322,7 +326,23 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
     }
     let args = command_line(m, lib, host, &paths, opts, &usb, host_audio());
-    let out = Command::new(QEMU).args(&args).output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
+    let mut cmd = Command::new(QEMU);
+    cmd.args(&args);
+    // "internet only": the guard goes into QEMU, or the machine does not start (never a silently open network)
+    let guard = match m.network {
+        NetworkMode::InternetOnly => {
+            let lib_file = host.netguard.clone().ok_or_else(|| {
+                tr("The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.").to_string()
+            })?;
+            cmd.env("LD_PRELOAD", &lib_file).env("KALANGO_NETGUARD_LOG", paths.dir.join("rede-bloqueada.log"));
+            Some(lib_file)
+        }
+        _ => {
+            cmd.env_remove("LD_PRELOAD");
+            None
+        }
+    };
+    let out = cmd.output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
     // what the machine started with: settings changed later apply at the next start (see settings::pending)
     let _ = std::fs::write(paths.dir.join("started.json"), serde_json::to_vec(m).unwrap_or_default());
     if !out.status.success() {
@@ -336,7 +356,38 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    if let Some(g) = guard {
+        let loaded = running_pid(lib, &m.id).is_some_and(|pid| guard_loaded(pid, &g));
+        if !loaded {
+            let _ = kill(lib, &m.id);
+            return Err(tr("The machine was turned off: its “internet only” network could not be enforced (the guard did not load into QEMU).").into());
+        }
+    }
+    enforce_network(lib, m);
     Ok(notices)
+}
+
+/// Whether the "internet only" guard is mapped into the QEMU process.
+pub fn guard_loaded(pid: i32, lib_file: &Path) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/maps")).is_ok_and(|maps| maps.lines().any(|l| l.ends_with(&*lib_file.to_string_lossy())))
+}
+
+/// "No network": the cable unplugged. Again after every snapshot with memory is loaded (the link state comes back
+/// with the snapshot).
+pub fn enforce_network(lib: &Library, m: &Machine) {
+    if m.network == NetworkMode::None {
+        if let Ok(mut q) = qmp(lib, &m.id) {
+            unplug_cable(&mut q, m);
+        }
+    }
+}
+
+/// As `enforce_network`, on a QMP connection already open (QEMU serves one client at a time: a second connection
+/// would wait for the first to close).
+pub fn unplug_cable(q: &mut Qmp, m: &Machine) {
+    if m.network == NetworkMode::None {
+        let _ = q.execute("set_link", Some(json!({ "name": "net0", "up": false })));
+    }
 }
 
 /// QEMU's error in words people understand, followed by QEMU's own line.
@@ -440,8 +491,14 @@ pub fn usb_attach(lib: &Library, id: &str, vendor: &str, product: &str, on: bool
 
 /// Forwards a port while the machine runs (QEMU's user network takes it at once).
 pub fn hostfwd(lib: &Library, id: &str, proto: &str, host: u16, guest: u16, add: bool) -> Result<(), String> {
+    // as at start: an "internet only" machine's ports listen on this computer only; "no network" forwards nothing
+    let mode = lib.load(id).map(|m| m.network).unwrap_or_default();
+    if add && mode == NetworkMode::None {
+        return Err(tr("The machine has no network.").into());
+    }
+    let bind = if mode == NetworkMode::InternetOnly { "127.0.0.1" } else { "" };
     let mut q = qmp(lib, id)?;
-    let line = if add { format!("hostfwd_add net0 {proto}::{host}-:{guest}") } else { format!("hostfwd_remove net0 {proto}::{host}") };
+    let line = if add { format!("hostfwd_add net0 {proto}:{bind}:{host}-:{guest}") } else { format!("hostfwd_remove net0 {proto}:{bind}:{host}") };
     let out = q.execute("human-monitor-command", Some(json!({ "command-line": line })))?;
     // the monitor answers in words: removing says "… removed", a failure says what failed
     let text = out.as_str().unwrap_or("").trim().to_string();
@@ -609,6 +666,7 @@ pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_me
             vdagent_on(&mut q);
         }
         r?;
+        unplug_cable(&mut q, m);
         if q.status()? != "running" {
             q.execute("cont", None)?;
         }
@@ -694,6 +752,7 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
     if off {
         vdagent_on(&mut q);
     }
+    unplug_cable(&mut q, m);
     if q.status().ok().as_deref() != Some("running") {
         q.execute("cont", None)?;
     }
@@ -727,6 +786,7 @@ mod tests {
             free_bytes: 0,
             vsock: true,
             render_node: Some("/dev/dri/renderD128".into()),
+            netguard: Some("/lib/libkalango_netguard.so".into()),
         }
     }
 
@@ -783,7 +843,8 @@ mod tests {
         h.kvm = false;
         let a = args(&m, &h);
         assert!(!a.contains("pflash"));
-        assert!(a.contains("-nic none"));
+        // no network: the card stays (snapshots with memory), restricted, and no port is forwarded
+        assert!(a.contains("-nic user,id=net0,model=virtio-net-pci,restrict=on "), "{a}");
         assert!(!a.contains("vdagent"));
         assert!(!a.contains("audiodev"));
         assert!(a.contains("-accel tcg -cpu max"));
@@ -791,6 +852,40 @@ mod tests {
         let a = args(&m, &host());
         assert!(a.contains("q35,smm=on") && a.contains("file=/fw/SEC.fd") && a.contains("efivars-secure.fd"));
         assert!(a.contains("-cpu host "), "nested keeps vmx: {a}");
+    }
+
+    #[test]
+    fn the_network_mode_never_changes_the_devices() {
+        let mut m = Machine::new("n", "N");
+        m.forwards.push(PortForward { proto: "tcp".into(), host: 2222, guest: 22, label: String::new() });
+        let mut lines = vec![];
+        for mode in [NetworkMode::Nat, NetworkMode::InternetOnly, NetworkMode::None] {
+            m.network = mode;
+            let a = args(&m, &host());
+            let nic = a.split(" -nic ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+            // everything but the user network's options is the same
+            lines.push(a.replace(&nic, "NIC"));
+            match mode {
+                NetworkMode::Nat => assert_eq!(nic, "user,id=net0,model=virtio-net-pci,hostfwd=tcp::2222-:22"),
+                // the forwarded port listens on this computer only, not on the home network
+                NetworkMode::InternetOnly => assert_eq!(nic, "user,id=net0,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22"),
+                NetworkMode::None => assert_eq!(nic, "user,id=net0,model=virtio-net-pci,restrict=on"),
+            }
+        }
+        assert!(lines.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn the_guard_is_found_in_the_process_maps() {
+        // this test's own process has libc mapped; a file that is not mapped is not found
+        let libc_file = std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.split_whitespace().nth(5).filter(|p| p.contains("libc.so")).map(PathBuf::from))
+            .unwrap();
+        let me = std::process::id() as i32;
+        assert!(guard_loaded(me, &libc_file));
+        assert!(!guard_loaded(me, Path::new("/nowhere/libkalango_netguard.so")));
     }
 
     #[test]

@@ -935,6 +935,7 @@ fn build_detail(ui: &Rc<Ui>, pg: &Rc<Page>) {
             match m.network {
                 crate::model::NetworkMode::Nat if m.forwards.is_empty() => tr("NAT").to_string(),
                 crate::model::NetworkMode::Nat => trf("NAT · {n} ports", &[("n", m.forwards.len().to_string())]),
+                crate::model::NetworkMode::InternetOnly => tr("Internet only").to_string(),
                 crate::model::NetworkMode::None => tr("No network").to_string(),
             },
             "net",

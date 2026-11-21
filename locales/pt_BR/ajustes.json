@@ -1,6 +1,7 @@
 {
  "1 change applies at the next start: {l}.": "1 mudança aplica ao religar: {l}.",
  "A disk can only grow.": "Um disco só pode crescer.",
+ "Internet only": "Só internet",
  "Memory must be between 256 MB and what this computer has.": "A memória precisa ficar entre 256 MB e o que este computador tem.",
  "None: the machine does not see your files. Sharing is your choice, and starts read only — writing can be allowed later in Settings.": "Nenhuma: a máquina não vê os seus arquivos. Compartilhar é uma escolha sua, e entra só como leitura — dá para liberar escrita depois em Ajustes.",
  "Restart now": "Religar agora",
