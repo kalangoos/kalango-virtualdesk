@@ -163,6 +163,10 @@ pub struct Machine {
     /// The state saved by "Save state and close", resumed by the next start.
     #[serde(default)]
     pub saved_state: bool,
+    /// A disposable copy made by `vm.clonar` for an agent's sandbox (its template's id): the library shows it apart
+    /// and the agents platform deletes it when the run ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_of: Option<String>,
     #[serde(default)]
     pub apps: Vec<GuestApp>,
     #[serde(default)]
@@ -204,6 +208,7 @@ impl Machine {
             snapshots: vec![],
             current_snapshot: None,
             saved_state: false,
+            sandbox_of: None,
             apps: vec![],
             created: now(),
             last_run: None,

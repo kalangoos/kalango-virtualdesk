@@ -197,6 +197,7 @@ pub fn step_words(tool: &str, args: &Value) -> (String, String) {
             _ => tr("Look at the shared folders").to_string(),
         },
         "vm.copiar_arquivo" => tr("Copy a file").to_string(),
+        "vm.clonar" => tr("Make a disposable copy for a sandbox").to_string(),
         "vm.executar" => tr("Run a command in the machine").to_string(),
         "vm.captura_de_tela" => tr("Look at the machine's screen").to_string(),
         "agente.plano" => tr("Lay out the plan").to_string(),
