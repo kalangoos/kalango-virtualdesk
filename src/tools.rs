@@ -514,7 +514,10 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
     lib.save(&m)?;
     let copied_ms = t0.elapsed().as_millis() as u64;
     let mut started = false;
-    if let Some(key) = a["snapshot"].as_str().filter(|k| !k.is_empty()) {
+    // no snapshot named: the template's latest one with memory (a ready machine in under a second), if it has one
+    let latest = m.snapshots.iter().rev().find(|s| s.with_memory).map(|s| s.tag.clone());
+    if let Some(key) = a["snapshot"].as_str().filter(|k| !k.is_empty()).map(str::to_string).or(latest) {
+        let key = key.as_str();
         let snap = m.snapshot(key).or_else(|| m.snapshots.iter().find(|s| s.name == key)).cloned().ok_or_else(|| trf("there is no snapshot “{s}”", &[("s", key.to_string())]))?;
         let r = if snap.with_memory {
             qemu::snapshot_load(lib, &m, host, &snap.tag, true).map_err(qemu::explain_snapshot)
