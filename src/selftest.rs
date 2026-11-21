@@ -826,7 +826,10 @@ fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), 
     apply(lib, host, id, S::Microphone(false))?;
     let m7 = lib.load(id)?;
     qemu::start(lib, &m7, host, qemu::StartOptions { paused: false, sound_card: Some(qemu::SoundCard::None) })?;
-    std::thread::sleep(Duration::from_secs(3));
+    let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
+    step("it boots", wait_screen(&s, Duration::from_secs(60)))?;
+    s.sender.close();
+    std::thread::sleep(Duration::from_secs(8));
     let tag7 = m7.next_snapshot_tag();
     check("old-style snapshot (no sound card)", qemu::snapshot_save(lib, &m7, &tag7)?, String::new())?;
     qemu::kill(lib, id)?;

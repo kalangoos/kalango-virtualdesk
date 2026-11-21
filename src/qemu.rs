@@ -308,10 +308,19 @@ pub fn command_line(
     a
 }
 
-/// How long one answer of QEMU's monitor may take while a snapshot or a saved state is written or read: the machine's
-/// memory goes to or from the disk meanwhile, and a loaded computer is slower. Two minutes, plus half a minute per GB.
+/// How long a silence of QEMU's monitor is looked at, while a snapshot or a saved state is written or read: when it
+/// runs out and QEMU's processor time moved, the wait goes on (a loaded computer, a big machine's memory); when it did
+/// not move, QEMU is stuck and the call ends with the command it did not answer. Two minutes, plus half a minute per GB.
 pub fn answer_wait(m: &Machine) -> Duration {
     Duration::from_secs(120 + m.memory_mb / 1024 * 30)
+}
+
+/// Sets the waits of a snapshot connection: patient while QEMU works, up to the whole job's time.
+fn patient(lib: &Library, m: &Machine, q: &mut Qmp) {
+    q.set_timeout(answer_wait(m));
+    if let Some(pid) = running_pid(lib, &m.id) {
+        q.patient(pid, job_wait(m));
+    }
 }
 
 /// How long a whole snapshot job may take: ten minutes, or two per GB of memory when that is more.
@@ -756,6 +765,21 @@ fn vdagent_off(q: &mut Qmp, m: &Machine) -> bool {
     true
 }
 
+/// As `vdagent_off`, and whether the channel really went: a machine still in its firmware has not taken the port yet
+/// and keeps it ("unplug pending"); a snapshot then would wait on that forever (QEMU stops answering). None: it went
+/// (or there was none); Some(reason): it did not, and nothing is saved or loaded.
+fn vdagent_off_checked(q: &mut Qmp, m: &Machine) -> Result<bool, String> {
+    let off = vdagent_off(q, m);
+    if off {
+        let gone = q.execute("chardev-remove", Some(json!({ "id": "vdagent0" }))).err().is_some_and(|e| e.contains("not found"));
+        if !gone {
+            vdagent_on(q);
+            return Err(tr("The machine is still starting (its clipboard channel is busy): take or load the snapshot in a moment.").into());
+        }
+    }
+    Ok(off)
+}
+
 fn vdagent_on(q: &mut Qmp) {
     let a = q.execute(
         "chardev-add",
@@ -795,9 +819,9 @@ pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, Stri
     }
     if is_running(lib, &m.id) {
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
+        patient(lib, m, &mut q);
         let job = format!("save-{tag}");
-        let off = vdagent_off(&mut q, m);
+        let off = vdagent_off_checked(&mut q, m)?;
         let r = q
             .execute("snapshot-save", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
             .and_then(|_| q.wait_job(&job, job_wait(m)))
@@ -873,7 +897,7 @@ pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_me
 /// Loads a snapshot with memory into the running (paused) QEMU and lets it run.
 fn load_into_running(lib: &Library, m: &Machine, tag: &str) -> Result<(), String> {
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
+    patient(lib, m, &mut q);
     let job = format!("load-{tag}");
     let off = vdagent_off(&mut q, m);
     let r = q
@@ -894,7 +918,7 @@ fn load_into_running(lib: &Library, m: &Machine, tag: &str) -> Result<(), String
 pub fn snapshot_delete(lib: &Library, m: &Machine, tag: &str) -> Result<(), String> {
     if is_running(lib, &m.id) {
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
+        patient(lib, m, &mut q);
         let job = format!("del-{tag}");
         q.execute("snapshot-delete", Some(json!({ "job-id": job, "tag": tag, "devices": disk_nodes(m) })))?;
         q.wait_job(&job, job_wait(m))
@@ -925,7 +949,7 @@ fn img_snapshot(disk: &Path, op: &str, tag: &str) -> Result<(), String> {
 /// back where it was.
 pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
+    patient(lib, m, &mut q);
     let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-saved", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
     let _ = q.wait_job("del-saved", Duration::from_secs(60));
     let off = vdagent_off(&mut q, m);
@@ -952,7 +976,7 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
     let card = recorded_card(lib, &m.id, SAVED_STATE_TAG);
     let n = start(lib, m, host, StartOptions { paused: true, sound_card: card })?;
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
+    patient(lib, m, &mut q);
     let off = vdagent_off(&mut q, m);
     let loaded = q
         .execute("snapshot-load", Some(json!({ "job-id": "load-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))

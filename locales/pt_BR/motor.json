@@ -34,6 +34,7 @@
  "The machine has no disk and no installation image.": "A máquina não tem disco nem imagem de instalação.",
  "The machine has no disk to keep the snapshot in.": "A máquina não tem disco para guardar o snapshot.",
  "The machine has no network.": "A máquina está sem rede.",
+ "The machine is still starting (its clipboard channel is busy): take or load the snapshot in a moment.": "A máquina ainda está ligando (o canal da área de transferência está ocupado): tire ou carregue o snapshot daqui a pouco.",
  "The machine was turned off: its QEMU is not the system's or runs code from outside the system's folders ({f}).": "A máquina foi desligada: o QEMU dela não é o do sistema ou roda código de fora das pastas do sistema ({f}).",
  "The machine was turned off: its “internet only” network could not be enforced (the guard did not load into QEMU).": "A máquina foi desligada: a rede “só internet” não pôde ser garantida (a proteção não carregou no QEMU).",
  "The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.": "A rede da máquina é “só internet”, mas falta a parte do Kalango VirtualDesk que a mantém fora da rede de casa (libkalango_netguard.so). Reinstale o VirtualDesk ou escolha outra rede nos ajustes da máquina.",
