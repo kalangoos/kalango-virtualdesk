@@ -49,6 +49,17 @@ impl Library {
         Library::at(root)
     }
 
+    /// The library as `open_default` finds it, without making its folder (to look a machine up: a question about a
+    /// machine never creates the person's library).
+    pub fn existing_default() -> Library {
+        let root = match std::env::var_os("KALANGO_VIRTUALDESK_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => data_home().join("kalango/virtualdesk/maquinas"),
+        };
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        Library { root }
+    }
+
     pub fn at(root: impl Into<PathBuf>) -> Library {
         let root = root.into();
         let _ = std::fs::create_dir_all(&root);

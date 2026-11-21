@@ -233,7 +233,7 @@ pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String
     // the machine resolved once, as the call itself will resolve it, whatever key named it
     if name != "vm.clonar" && name != "vm.criar" && name != "vm.listar" {
         // (a call that names no machine, or one that does not exist, fails when it runs, by the same rule)
-        if let Ok(m) = machine(&Library::open_default(), args) {
+        if let Ok(m) = machine(&Library::existing_default(), args) {
             if m.sandbox_of.is_some() {
                 if let Some(why) = connects_senses(name, args) {
                     return Ok((true, why));
@@ -279,7 +279,7 @@ fn widens_network(name: &str, args: &Value) -> Option<String> {
     match name {
         "vm.clonar" => {
             // copying a machine the person did not mark as a template (one of theirs, with their things inside)
-            if !machine(&Library::open_default(), args).is_ok_and(|m| m.template) {
+            if !machine(&Library::existing_default(), args).is_ok_and(|m| m.template) {
                 return Some(tr("copying a machine that is not marked as a template for sandboxes asks every time").to_string());
             }
             let mode = word.map(NetworkMode::from_word).unwrap_or(Some(NetworkMode::InternetOnly));
@@ -288,7 +288,7 @@ fn widens_network(name: &str, args: &Value) -> Option<String> {
         }
         "vm.ajustes" => {
             let w = word?;
-            let m = machine(&Library::open_default(), args).ok().filter(|m| m.sandbox_of.is_some())?;
+            let m = machine(&Library::existing_default(), args).ok().filter(|m| m.sandbox_of.is_some())?;
             NetworkMode::from_word(w)
                 .is_none_or(|n| n.openness() > m.network.openness())
                 .then(|| tr("opening the network of a sandbox copy asks every time").to_string())
@@ -1149,6 +1149,8 @@ mod tests {
     fn the_person_s_choices_decide_who_asks() {
         let d = std::env::temp_dir().join(format!("kvd-tools-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &d);
+        // the test's own library from the start (a question about a machine reads the library)
+        std::env::set_var("KALANGO_VIRTUALDESK_DIR", d.join("maquinas"));
         assert!(!needs_approval("vm.listar", &json!({})).unwrap().0);
         assert!(needs_approval("vm.executar", &json!({})).unwrap().0);
         assert!(!needs_approval("vm.snapshot", &json!({"acao": "tirar"})).unwrap().0);
