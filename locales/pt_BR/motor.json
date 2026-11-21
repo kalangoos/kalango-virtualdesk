@@ -6,6 +6,7 @@
  "A shared folder is mounted in the machine: unmount it there (or turn the machine off) to keep its memory.": "Uma pasta compartilhada está montada na máquina: desmonte-a lá (ou desligue a máquina) para guardar a memória.",
  "Agents may not use the network “{rede}” (Settings › Network), and this machine would go out through it.": "Os agentes não podem usar a rede “{rede}” (Configurações › Rede), e esta máquina sairia por ela.",
  "Agents use virtual machines through kalangod's vm.* tools (with their approvals), not by running Kalango VirtualDesk.": "Os agentes usam máquinas virtuais pelas ferramentas vm.* do kalangod (com as aprovações delas), não rodando o Kalango VirtualDesk.",
+ "Changes to machines from the command line come only through kalangod (an agent's vm.* tools); use the window.": "Mudanças nas máquinas pela linha de comando vêm só pelo kalangod (as ferramentas vm.* de um agente); use a janela.",
  "Cinnamon": "Cinnamon",
  "Could not copy the disk: {e}": "Não deu para copiar o disco: {e}",
  "Could not create the disk: {e}": "Não deu para criar o disco: {e}",
@@ -41,6 +42,7 @@
  "The server did not answer ({u}).": "O servidor não respondeu ({u}).",
  "The shared folder name “{t}” can only have letters, digits, - and _.": "O nome da pasta compartilhada “{t}” só pode ter letras, números, - e _.",
  "There is not enough free memory for this machine.": "Não há memória livre suficiente para esta máquina.",
+ "This snapshot was taken with other devices and cannot be resumed with its memory ({e}). Go back to it with the machine off (its disk only), or start the machine fresh.": "Este snapshot foi tirado com outros dispositivos e não pode ser retomado com a memória ({e}). Volte para ele com a máquina desligada (só o disco) ou ligue a máquina do zero.",
  "This system has no public image yet.": "Este sistema ainda não tem imagem pública.",
  "Two shared folders are called “{t}”.": "Duas pastas compartilhadas se chamam “{t}”.",
  "UEFI firmware (package ovmf) is not installed. Choose BIOS in the machine's settings or install it.": "O firmware UEFI (pacote ovmf) não está instalado. Escolha BIOS nos ajustes da máquina ou instale-o.",
@@ -52,6 +54,7 @@
  "qemu-img did not run ({e}). Install the qemu-utils package.": "O qemu-img não rodou ({e}). Instale o pacote qemu-utils.",
  "rede: nat, internet or nenhuma": "rede: nat, internet ou nenhuma",
  "there is already a machine called “{n}”": "já existe uma máquina chamada “{n}”",
+ "unknown (kalangod did not answer)": "desconhecida (o kalangod não respondeu)",
  "{d}: no permission to share it (see USB in the settings).": "{d}: sem permissão para compartilhar (veja USB nos ajustes).",
  "{p} is not this user's own folder.": "{p} não é uma pasta só deste usuário."
 }

@@ -61,6 +61,14 @@ for t in by_text(nodes, "+ Adicionar pasta"):
 # no folder shared: nothing to mount (the app shows no mount command then)
 cmd("edit.delete", {"ids": by_text(nodes, "PARA MONTAR NO LINUX DA MÁQUINA") + by_name(nodes, "comando")})
 cmd("node.set", {"ids": [folders], "height": 110})
+# the chip stands 8 px after the group's title (it touched it)
+ft = tree(folders)
+title = [n for n in ft if n.get("characters") == "PASTAS COMPARTILHADAS"]
+if title:
+    tw = children(title[0]["id"], 0)
+    for n in ft:
+        if n.get("name") == "chip · ao religar":
+            cmd("node.set", {"ids": [n["id"]], "x": tw["x"] + tw["width"] + 8})
 # the groups below come up by what the folders group lost
 for name in ("Grupo · Área de transferência", "Grupo · USB", "Grupo · Rede"):
     for g in by_name(nodes, name):

@@ -53,7 +53,8 @@ impl Qmp {
         b.push(b'\n');
         self.w.write_all(&b).map_err(|e| e.to_string())?;
         loop {
-            let v = self.read()?;
+            // a QEMU that does not answer says which command it did not answer
+            let v = self.read().map_err(|e| format!("QEMU did not answer {cmd}: {e}"))?;
             if v.get("event").is_some() {
                 self.events.push(v);
                 continue;

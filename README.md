@@ -36,6 +36,9 @@ cargo test --release       # testes automáticos
   nenhuma interface nem rota daqui, e serviços que a pessoa expõe na internet de propósito. O DNS para um servidor
   de nomes da rede de casa passa só como pergunta DNS (um datagrama com cara de pergunta); o nome perguntado ainda
   pode carregar dados até esse servidor.
+- Mudanças nas máquinas pela linha de comando (`kalango-virtualdesk ferramenta vm.…`) vêm só do kalangod, com uma prova
+  de uso único que ele confirma no socket dele; sem ela (um script, um conector que saiu do slice dos agentes) são
+  recusadas, e de dentro do slice dos agentes o programa só lê. A pessoa muda as máquinas na janela.
 - Um agente (chamado pelo kalangod) nunca liga uma máquina com rede numa rede que a pessoa deixou sem agentes: o
   `qemu::start`, por onde passa todo início, recusa; e o kalangod desliga as cópias de sandbox com rede que estiverem
   ligadas quando o computador entra numa rede assim. Só uma máquina marcada como "Modelo para sandboxes" (Ajustes ›

@@ -74,6 +74,71 @@ pub fn run_paths(lib: &Library, id: &str) -> RunPaths {
 pub struct StartOptions {
     /// Start frozen (`-S`): used to load a saved state or a snapshot with memory before running.
     pub paused: bool,
+    /// The sound card to start with, when it must be the one a snapshot was taken with (None: the machine's own).
+    pub sound_card: Option<SoundCard>,
+}
+
+/// The sound card of a running QEMU (part of the devices a snapshot with memory holds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundCard {
+    None,
+    Output,
+    Duplex,
+}
+
+impl SoundCard {
+    /// The card a machine's settings give.
+    pub fn of(m: &Machine) -> SoundCard {
+        match (m.sound, m.microphone) {
+            (false, _) => SoundCard::None,
+            (true, false) => SoundCard::Output,
+            (true, true) => SoundCard::Duplex,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            SoundCard::None => "nenhuma",
+            SoundCard::Output => "saida",
+            SoundCard::Duplex => "entrada_e_saida",
+        }
+    }
+
+    pub fn from_word(w: &str) -> Option<SoundCard> {
+        [SoundCard::None, SoundCard::Output, SoundCard::Duplex].into_iter().find(|c| c.word() == w)
+    }
+
+    /// The cards to try for a snapshot with memory whose card was not recorded (taken by an older VirtualDesk, which
+    /// left the card out when this computer had no audio server): the machine's own first, then the others.
+    pub fn candidates(m: &Machine) -> Vec<SoundCard> {
+        let own = SoundCard::of(m);
+        std::iter::once(own).chain([SoundCard::None, SoundCard::Output, SoundCard::Duplex].into_iter().filter(|c| *c != own)).collect()
+    }
+}
+
+/// The file where a machine keeps which sound card each snapshot with memory (and the saved state) was taken with.
+fn cards_file(lib: &Library, id: &str) -> PathBuf {
+    lib.dir(id).join("placas-de-som.json")
+}
+
+/// The card a snapshot was taken with, when recorded.
+pub fn recorded_card(lib: &Library, id: &str, tag: &str) -> Option<SoundCard> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(cards_file(lib, id)).ok()?).ok()?;
+    v[tag].as_str().and_then(SoundCard::from_word)
+}
+
+/// Records the card the running QEMU has for a snapshot just taken.
+fn record_card(lib: &Library, id: &str, tag: &str) {
+    let Some(card) = std::fs::read_to_string(run_paths(lib, id).dir.join("placa-de-som")).ok().and_then(|w| SoundCard::from_word(w.trim())) else { return };
+    let p = cards_file(lib, id);
+    let mut v: serde_json::Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+    v[tag] = json!(card.word());
+    let _ = std::fs::write(&p, v.to_string());
+}
+
+/// Whether a failed load is about the devices (the snapshot holds a device this start does not have, or misses one).
+fn devices_differ(e: &str) -> bool {
+    ["Unknown savevm section", "Missing section footer", "error while loading state", "while loading VM state", "section", "load of migration failed"].iter().any(|s| e.contains(s))
 }
 
 /// Which audio server the host has: PipeWire/PulseAudio (through its pulse socket) or none.
@@ -221,15 +286,16 @@ pub fn command_line(
         }
     }
     // sound: the same sound card whether or not this computer has an audio server now (QEMU's "none" backend then),
-    // so a snapshot with memory taken on one start loads on another
-    if m.sound {
+    // so a snapshot with memory taken on one start loads on another; a snapshot's own card when it is loaded
+    let card = opts.sound_card.unwrap_or(SoundCard::of(m));
+    if card != SoundCard::None {
         push(&[
             "-audiodev",
             &format!("{audio},id=snd0"),
             "-device",
             "intel-hda",
             "-device",
-            if m.microphone { "hda-duplex,audiodev=snd0" } else { "hda-output,audiodev=snd0" },
+            if card == SoundCard::Duplex { "hda-duplex,audiodev=snd0" } else { "hda-output,audiodev=snd0" },
         ]);
     }
     push(&["-device", "virtio-balloon-pci", "-object", "rng-random,filename=/dev/urandom,id=rng0", "-device", "virtio-rng-pci,rng=rng0"]);
@@ -240,6 +306,17 @@ pub fn command_line(
     }
     push(&["-daemonize", "-pidfile", &paths.pid.display().to_string()]);
     a
+}
+
+/// How long one answer of QEMU's monitor may take while a snapshot or a saved state is written or read: the machine's
+/// memory goes to or from the disk meanwhile, and a loaded computer is slower. Two minutes, plus half a minute per GB.
+pub fn answer_wait(m: &Machine) -> Duration {
+    Duration::from_secs(120 + m.memory_mb / 1024 * 30)
+}
+
+/// How long a whole snapshot job may take: ten minutes, or two per GB of memory when that is more.
+pub fn job_wait(m: &Machine) -> Duration {
+    Duration::from_secs(600.max(m.memory_mb / 1024 * 120))
 }
 
 /// The command line a machine would start with, as one string (for checks).
@@ -324,9 +401,9 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     }
     // the one place every start goes through (turning on, continuing a saved state, a snapshot with memory, a command
     // that starts it): an agent never starts a machine with network on a network the person keeps the agents off
-    // (who calls is told by the kernel — this program's parent is kalangod — not by a variable; and the network kalangod
-    // keeps the agents off, by kalangod)
-    if crate::caller::started_by_kalangod() {
+    // (who calls: a call kalangod vouched for — an agent's — not a variable; and the network kept off the agents, as
+    // kalangod says now)
+    if crate::caller::vouched() {
         if let Some(why) = agent_blocked(m, true, &crate::caller::blocked_network().unwrap_or_default()) {
             return Err(why);
         }
@@ -334,7 +411,7 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     let paths = run_paths(lib, &m.id);
     crate::library::check_run_dir(&crate::library::runtime_base(), &paths.dir)?;
     std::fs::create_dir_all(&paths.dir).map_err(|e| e.to_string())?;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o700));
     for s in [&paths.qmp, &paths.vnc, &paths.qga, &paths.pid] {
         let _ = std::fs::remove_file(s);
@@ -420,6 +497,7 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     let out = cmd.output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
     // what the machine started with: settings changed later apply at the next start (see settings::pending)
     let _ = std::fs::write(paths.dir.join("started.json"), serde_json::to_vec(m).unwrap_or_default());
+    let _ = std::fs::write(paths.dir.join("placa-de-som"), opts.sound_card.unwrap_or(SoundCard::of(m)).word());
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(explain(&err));
@@ -717,15 +795,18 @@ pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, Stri
     }
     if is_running(lib, &m.id) {
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
+        q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
         let job = format!("save-{tag}");
         let off = vdagent_off(&mut q, m);
         let r = q
             .execute("snapshot-save", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
-            .and_then(|_| q.wait_job(&job, Duration::from_secs(600)))
+            .and_then(|_| q.wait_job(&job, job_wait(m)))
             .map_err(explain_snapshot);
         if off {
             vdagent_on(&mut q);
+        }
+        if r.is_ok() {
+            record_card(lib, &m.id, tag);
         }
         r.map(|_| true)
     } else {
@@ -741,26 +822,40 @@ pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, Stri
 pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_memory: bool) -> Result<(), String> {
     let running = is_running(lib, &m.id);
     if with_memory {
-        if !running {
-            start(lib, m, host, StartOptions { paused: true })?;
+        // the devices the snapshot was taken with: its recorded sound card, or (an older snapshot) each card in turn
+        let cards = match recorded_card(lib, &m.id, tag) {
+            Some(c) => vec![c],
+            None => SoundCard::candidates(m),
+        };
+        let mut last = String::new();
+        for (i, card) in cards.iter().enumerate() {
+            let now = std::fs::read_to_string(run_paths(lib, &m.id).dir.join("placa-de-som")).ok().and_then(|w| SoundCard::from_word(w.trim()));
+            if is_running(lib, &m.id) && now != Some(*card) {
+                kill(lib, &m.id)?;
+            }
+            if !is_running(lib, &m.id) {
+                start(lib, m, host, StartOptions { paused: true, sound_card: Some(*card) })?;
+            }
+            match load_into_running(lib, m, tag) {
+                Ok(()) => {
+                    record_card(lib, &m.id, tag);
+                    return Ok(());
+                }
+                Err(e) if devices_differ(&e) && i + 1 < cards.len() => last = e,
+                Err(e) => {
+                    last = e;
+                    break;
+                }
+            }
         }
-        let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
-        let job = format!("load-{tag}");
-        let off = vdagent_off(&mut q, m);
-        let r = q
-            .execute("snapshot-load", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
-            .and_then(|_| q.wait_job(&job, Duration::from_secs(600)))
-            .map_err(explain_snapshot);
-        if off {
-            vdagent_on(&mut q);
+        if devices_differ(&last) {
+            let _ = kill(lib, &m.id);
+            return Err(trf(
+                "This snapshot was taken with other devices and cannot be resumed with its memory ({e}). Go back to it with the machine off (its disk only), or start the machine fresh.",
+                &[("e", last)],
+            ));
         }
-        r?;
-        unplug_cable(&mut q, m);
-        if q.status()? != "running" {
-            q.execute("cont", None)?;
-        }
-        Ok(())
+        Err(last)
     } else {
         if running {
             kill(lib, &m.id)?;
@@ -775,13 +870,34 @@ pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_me
     }
 }
 
+/// Loads a snapshot with memory into the running (paused) QEMU and lets it run.
+fn load_into_running(lib: &Library, m: &Machine, tag: &str) -> Result<(), String> {
+    let mut q = qmp(lib, &m.id)?;
+    q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
+    let job = format!("load-{tag}");
+    let off = vdagent_off(&mut q, m);
+    let r = q
+        .execute("snapshot-load", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
+        .and_then(|_| q.wait_job(&job, job_wait(m)))
+        .map_err(explain_snapshot);
+    if off {
+        vdagent_on(&mut q);
+    }
+    r?;
+    unplug_cable(&mut q, m);
+    if q.status()? != "running" {
+        q.execute("cont", None)?;
+    }
+    Ok(())
+}
+
 pub fn snapshot_delete(lib: &Library, m: &Machine, tag: &str) -> Result<(), String> {
     if is_running(lib, &m.id) {
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
+        q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
         let job = format!("del-{tag}");
         q.execute("snapshot-delete", Some(json!({ "job-id": job, "tag": tag, "devices": disk_nodes(m) })))?;
-        q.wait_job(&job, Duration::from_secs(600))
+        q.wait_job(&job, job_wait(m))
     } else {
         for d in &m.disks {
             img_snapshot(&lib.disk_path(m, d), "-d", tag)?;
@@ -809,13 +925,13 @@ fn img_snapshot(disk: &Path, op: &str, tag: &str) -> Result<(), String> {
 /// back where it was.
 pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
+    q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
     let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-saved", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
     let _ = q.wait_job("del-saved", Duration::from_secs(60));
     let off = vdagent_off(&mut q, m);
     let r = q
         .execute("snapshot-save", Some(json!({ "job-id": "save-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
-        .and_then(|_| q.wait_job("save-state", Duration::from_secs(600)))
+        .and_then(|_| q.wait_job("save-state", job_wait(m)))
         .map_err(explain_snapshot);
     if let Err(e) = r {
         if off {
@@ -823,6 +939,7 @@ pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
         }
         return Err(e);
     }
+    record_card(lib, &m.id, SAVED_STATE_TAG);
     drop(q);
     kill(lib, &m.id)
 }
@@ -832,17 +949,22 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
     if !m.saved_state {
         return start(lib, m, host, StartOptions::default());
     }
-    let n = start(lib, m, host, StartOptions { paused: true })?;
+    let card = recorded_card(lib, &m.id, SAVED_STATE_TAG);
+    let n = start(lib, m, host, StartOptions { paused: true, sound_card: card })?;
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
+    q.set_timeout(answer_wait(m)); // each answer; the job itself is polled (wait_job)
     let off = vdagent_off(&mut q, m);
     let loaded = q
         .execute("snapshot-load", Some(json!({ "job-id": "load-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
-        .and_then(|_| q.wait_job("load-state", Duration::from_secs(600)));
+        .and_then(|_| q.wait_job("load-state", job_wait(m)));
     if off {
         vdagent_on(&mut q);
     }
     unplug_cable(&mut q, m);
+    // a state that did not load leaves the machine half-way: it starts over from the firmware (a cold boot)
+    if loaded.is_err() {
+        let _ = q.execute("system_reset", None);
+    }
     if q.status().ok().as_deref() != Some("running") {
         q.execute("cont", None)?;
     }
@@ -852,6 +974,7 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
         Ok(()) => Ok(n),
         // the state did not load (the settings changed since?): the machine starts fresh, and says so
         Err(e) => Ok([n, vec![trf("The saved state could not be resumed ({e}); the machine started fresh.", &[("e", e)])]].concat()),
+        // (a state taken with other devices than now: see the snapshot's sound card above)
     }
 }
 
@@ -980,6 +1103,45 @@ mod tests {
         assert!(agent_blocked(&m, true, "Celular de Ana").is_some());
         m.network = NetworkMode::None;
         assert!(agent_blocked(&m, true, "Celular de Ana").is_none(), "no network: fine");
+    }
+
+    #[test]
+    fn a_snapshot_s_sound_card_is_recorded_and_used() {
+        let d = std::env::temp_dir().join(format!("kvd-placa-{}", std::process::id()));
+        let lib = Library::at(&d);
+        let mut m = Machine::new("s", "S");
+        m.sound = true;
+        std::fs::create_dir_all(lib.dir("s")).unwrap();
+        // nothing recorded (an older snapshot): the machine's own card first, then each other
+        assert_eq!(recorded_card(&lib, "s", "s1"), None);
+        assert_eq!(SoundCard::candidates(&m), vec![SoundCard::Output, SoundCard::None, SoundCard::Duplex]);
+        // the card the running QEMU had is kept with the snapshot
+        let run = run_paths(&lib, "s").dir;
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("placa-de-som"), SoundCard::None.word()).unwrap();
+        record_card(&lib, "s", "s1");
+        assert_eq!(recorded_card(&lib, "s", "s1"), Some(SoundCard::None));
+        // and the start for that snapshot has that card, whatever the machine's settings say now
+        let paths = run_paths(&lib, "s");
+        let with = command_line(&m, &lib, &host(), &paths, StartOptions { paused: true, sound_card: Some(SoundCard::None) }, &[], "pa").join(" ");
+        assert!(!with.contains("intel-hda"), "{with}");
+        let own = command_line(&m, &lib, &host(), &paths, StartOptions::default(), &[], "pa").join(" ");
+        assert!(own.contains("hda-output"));
+        assert!(devices_differ("qemu-system-x86_64: Unknown savevm section or instance 'hda-audio' 0"));
+        assert!(devices_differ("Error -22 while loading VM state"));
+        assert!(!devices_differ("Disk full"));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn bigger_machines_get_more_time_for_their_memory() {
+        let mut m = Machine::new("x", "X");
+        m.memory_mb = 512;
+        assert_eq!(answer_wait(&m), Duration::from_secs(120));
+        m.memory_mb = 32 * 1024;
+        assert_eq!(answer_wait(&m), Duration::from_secs(120 + 32 * 30));
+        assert_eq!(job_wait(&m), Duration::from_secs(32 * 120));
     }
 
     #[test]

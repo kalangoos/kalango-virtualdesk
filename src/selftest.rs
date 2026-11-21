@@ -797,7 +797,11 @@ fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), 
     apply(lib, host, id, S::Sound(true))?;
     apply(lib, host, id, S::Microphone(true))?;
     qemu::start(lib, &lib.load(id)?, host, Default::default())?;
-    std::thread::sleep(Duration::from_secs(3));
+    // (the guest booted: a snapshot of a machine still in its firmware is not what a template is)
+    let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
+    step("template with microphone boots", wait_screen(&s, Duration::from_secs(60)))?;
+    s.sender.close();
+    std::thread::sleep(Duration::from_secs(8));
     let tag = lib.load(id)?.next_snapshot_tag();
     let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
     let mut mm = lib.load(id)?;
@@ -816,6 +820,27 @@ fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), 
     )?;
     let _ = qemu::kill(lib, &copy);
     let _ = lib.delete(&copy);
+
+    // 7. a snapshot with memory taken by an older VirtualDesk without a sound card (this computer had no audio server
+    // then) and no record of it: the machine has sound now, and the snapshot still loads (each card is tried)
+    apply(lib, host, id, S::Microphone(false))?;
+    let m7 = lib.load(id)?;
+    qemu::start(lib, &m7, host, qemu::StartOptions { paused: false, sound_card: Some(qemu::SoundCard::None) })?;
+    std::thread::sleep(Duration::from_secs(3));
+    let tag7 = m7.next_snapshot_tag();
+    check("old-style snapshot (no sound card)", qemu::snapshot_save(lib, &m7, &tag7)?, String::new())?;
+    qemu::kill(lib, id)?;
+    let _ = std::fs::remove_file(lib.dir(id).join("placas-de-som.json"));
+    let t0 = Instant::now();
+    let r = qemu::snapshot_load(lib, &lib.load(id)?, host, &tag7, true);
+    let card = std::fs::read_to_string(qemu::run_paths(lib, id).dir.join("placa-de-som")).unwrap_or_default();
+    check(
+        "it loads with the card it was taken with, found by trying",
+        r.is_ok() && qemu::is_running(lib, id) && card == qemu::SoundCard::None.word(),
+        format!("{r:?} · {card} · {} ms", t0.elapsed().as_millis()),
+    )?;
+    check("and that card is now recorded", qemu::recorded_card(lib, id, &tag7) == Some(qemu::SoundCard::None), String::new())?;
+    qemu::kill(lib, id)?;
     println!("all network modes checked");
     Ok(())
 }

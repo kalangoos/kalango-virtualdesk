@@ -147,5 +147,6 @@
  "{n} was already off": "{n} já estava desligada",
  "{n} was already on": "{n} já estava ligada",
  "“create an Alpine machine with 1 GB”": "“crie uma máquina Alpine com 1 GB”",
+ "“id” and “maquina” name different machines": "“id” e “maquina” dizem máquinas diferentes",
  "“install git in this machine”": "“instale o git nesta máquina”"
 }

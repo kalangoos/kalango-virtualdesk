@@ -171,7 +171,7 @@ impl Library {
             m.disks[i].file = file;
         }
         // UEFI variables and snapshot pictures come along
-        for extra in ["efivars.fd", "thumb.png"] {
+        for extra in ["efivars.fd", "thumb.png", "placas-de-som.json"] {
             let f = self.dir(&src.id).join(extra);
             if f.exists() {
                 let _ = std::fs::copy(&f, dir.join(extra));

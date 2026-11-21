@@ -230,7 +230,9 @@ pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String
     // reaches the internet — to the person's devices or data: the microphone and the clipboard ask every time; files,
     // folders and disc images follow the person's choices, with that reason.
     let mut crossing = None;
-    if name != "vm.clonar" && args.get("id").is_some() {
+    // the machine resolved once, as the call itself will resolve it, whatever key named it
+    if name != "vm.clonar" && name != "vm.criar" && name != "vm.listar" {
+        // (a call that names no machine, or one that does not exist, fails when it runs, by the same rule)
         if let Ok(m) = machine(&Library::open_default(), args) {
             if m.sandbox_of.is_some() {
                 if let Some(why) = connects_senses(name, args) {
@@ -300,7 +302,7 @@ const INSIDE: &[&str] = &["vm.listar", "vm.captura_de_tela", "vm.ligar", "vm.pau
 
 /// The settings of `vm.ajustes` that stay inside a copy: its own processors, memory, name, sound out, the window, and
 /// a network made narrower (wider asks every time, before this). Turning the microphone or the clipboard off too.
-const INSIDE_SETTINGS: &[&str] = &["id", "maquina", "nome", "cpus", "memoria_mb", "aninhada", "som", "tela_cheia_ao_abrir", "novo_nome", "rede"];
+const INSIDE_SETTINGS: &[&str] = &["id", "maquina", "cpus", "memoria_mb", "aninhada", "som", "tela_cheia_ao_abrir", "novo_nome", "rede"];
 
 /// Whether a call on a sandbox copy stays inside it: an allowlist — whatever is not listed (a folder shared, a file
 /// copied in or out, a disc image of the person's, a setting added later) asks as the person chose.
@@ -373,12 +375,21 @@ fn s<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
     a[k].as_str().filter(|v| !v.is_empty()).ok_or_else(|| trf("argument '{k}' is required", &[("k", k.to_string())]))
 }
 
+/// Which machine a call names: `id` (or, the same, `maquina`; both must agree when both are given). The one rule used
+/// to approve a call and to run it.
+fn machine_key(a: &Value) -> Result<String, String> {
+    let id = a["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let alias = a["maquina"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    match (id, alias) {
+        (Some(i), Some(m)) if !i.eq_ignore_ascii_case(m) => Err(tr("“id” and “maquina” name different machines").into()),
+        (Some(k), _) | (None, Some(k)) => Ok(k.to_string()),
+        (None, None) => Err(tr("say which machine (id or name)").into()),
+    }
+}
+
 /// The machine by id or by name (agents often say the name).
 fn machine(lib: &Library, a: &Value) -> Result<Machine, String> {
-    let key = a["id"].as_str().or(a["maquina"].as_str()).or(a["nome"].as_str()).unwrap_or("").trim().to_string();
-    if key.is_empty() {
-        return Err(tr("say which machine (id or name)").into());
-    }
+    let key = machine_key(a)?;
     let all = lib.list();
     all.iter()
         .find(|m| m.id == key)
@@ -1016,6 +1027,12 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
             }
         }
         [name, a] => {
+            // a change from the command line is kalangod's (an agent's call it approved), with its one-time proof; the
+            // person changes machines in the window
+            if !crate::caller::read_only_call(args) && !crate::caller::vouch(name) {
+                print(json!({ "erro": tr("Changes to machines from the command line come only through kalangod (an agent's vm.* tools); use the window.") }));
+                return std::process::ExitCode::FAILURE;
+            }
             let lib = Library::open_default();
             match serde_json::from_str::<Value>(a).map_err(|e| e.to_string()).and_then(|a| run(&lib, name, &a)) {
                 Ok(o) => {
@@ -1038,6 +1055,22 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_is_checked_whatever_key_names_it() {
+        let d = std::env::temp_dir().join(format!("kvd-chave-{}", std::process::id()));
+        let lib = Library::at(d.join("maquinas"));
+        let mut c = Machine::new("copia", "copia");
+        c.sandbox_of = Some("modelo".into());
+        lib.save(&c).unwrap();
+        lib.save(&Machine::new("minha", "minha")).unwrap();
+        assert_eq!(machine(&lib, &json!({"maquina": "copia"})).unwrap().id, "copia");
+        assert_eq!(machine(&lib, &json!({"id": "copia", "maquina": "COPIA"})).unwrap().id, "copia");
+        assert!(machine(&lib, &json!({"id": "copia", "maquina": "minha"})).is_err(), "two machines named at once");
+        assert!(machine(&lib, &json!({"nome": "copia"})).is_err(), "nome is never which machine (vm.clonar's new name)");
+        assert!(machine(&lib, &json!({})).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_copy_never_takes_another_machine_s_name() {
@@ -1155,8 +1188,11 @@ mod tests {
         // the reason says why: a copy with internet
         let (_, why) = needs_approval("vm.copiar_arquivo", &json!({"id": "caixa-1", "de": "/tmp/x", "para": "/root/x"})).unwrap();
         assert!(why.contains("sandbox copy") && why.contains("internet"), "{why}");
-        // the microphone and the clipboard ask every time, whatever the person chose for settings
+        // the microphone and the clipboard ask every time, whatever the person chose for settings — and whatever key
+        // names the copy
         set_ask("ajustes", Ask::Never).unwrap();
+        assert!(needs_approval("vm.ajustes", &json!({"maquina": "caixa-1", "microfone": true})).unwrap().0, "named by maquina");
+        assert!(needs_approval("vm.copiar_arquivo", &json!({"maquina": "caixa-1", "de": "/tmp/x", "para": "/root/x"})).unwrap().0);
         for k in ["microfone", "area_de_transferencia"] {
             assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", k: true})).unwrap().0, "{k} on");
             assert!(!needs_approval("vm.ajustes", &json!({"id": "caixa-1", k: false})).unwrap().0, "{k} off stays inside");
