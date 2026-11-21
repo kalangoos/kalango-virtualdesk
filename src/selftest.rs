@@ -767,6 +767,25 @@ fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), 
         check(&format!("no network refuses {u}"), !reached(&out) && !out.contains("Example Domain"), out.chars().take(80).collect())?;
     }
     qemu::kill(lib, id)?;
+
+    // 4. "no network" stays after a cold restart (it is the machine's own setting, not only the cable of a session)
+    qemu::start(lib, &lib.load(id)?, host, Default::default())?;
+    let cl = cmdline(lib, id);
+    check("no network after a cold restart: restricted", cl.contains("restrict=on") && lib.load(id)?.network == NetworkMode::None, String::new())?;
+    qemu::kill(lib, id)?;
+
+    // 5. fail closed: a guard that does not load into QEMU (here a file that is not a library: the loader skips it and
+    // QEMU starts anyway) turns the machine off, and no guard at all does not start it
+    apply(lib, host, id, S::Network(NetworkMode::InternetOnly))?;
+    let fake = lib.root.join("libkalango_netguard.so");
+    std::fs::write(&fake, "not a library").map_err(|e| e.to_string())?;
+    let mut h = host.clone();
+    h.netguard = Some(fake.clone());
+    let r = qemu::start(lib, &lib.load(id)?, &h, Default::default());
+    check("a guard that does not load turns the machine off", r.is_err() && !qemu::is_running(lib, id), format!("{r:?}"))?;
+    h.netguard = None;
+    let r = qemu::start(lib, &lib.load(id)?, &h, Default::default());
+    check("no guard: the machine does not start", r.is_err() && !qemu::is_running(lib, id), format!("{r:?}"))?;
     println!("all network modes checked");
     Ok(())
 }
@@ -825,7 +844,11 @@ pub fn downloads(dir: &Path) -> Result<(), String> {
     let bad = dir.join("ruim.iso");
     let r = wait(catalog::Download::start(&url, &bad, &"0".repeat(64))?);
     let part_gone = !dir.join("ruim.iso.part").exists() && !bad.exists();
-    step("stand-in: a file that does not match is deleted", if r.is_err() && part_gone { Ok(r.unwrap_err()) } else { Err(format!("{r:?}")) })?;
+    let verdict = match r {
+        Err(e) if part_gone => Ok(e),
+        other => Err(format!("{other:?}, part gone: {part_gone}")),
+    };
+    step("stand-in: a file that does not match is deleted", verdict)?;
     // the real one, small
     let e = catalog::CATALOG.iter().find(|e| e.id == "alpine").ok_or("no alpine in the catalog")?;
     let t0 = Instant::now();

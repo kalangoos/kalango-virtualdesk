@@ -183,7 +183,17 @@ impl Library {
         if dir.parent() != Some(self.root.as_path()) || id.is_empty() || id.contains('/') || id.starts_with('.') {
             return Err(tr("Refused: that is not a machine of the library.").into());
         }
-        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())
+        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        // and its folder of sockets in the runtime folder (left behind, each deleted sandbox copy kept one)
+        let run = self.run_dir(id);
+        if !run.join("qemu.pid").exists() || !crate::qemu::is_running(self, id) {
+            let _ = std::fs::remove_dir_all(&run);
+            // the library's folder there too, once it holds nothing (remove_dir refuses a folder with something in it)
+            if let Some(p) = run.parent() {
+                let _ = std::fs::remove_dir(p);
+            }
+        }
+        Ok(())
     }
 
     /// Bytes the machine's folder takes on disk (the real size of sparse files).
@@ -404,6 +414,20 @@ mod tests {
         lib.delete(&c.id).unwrap();
         assert!(lib.delete("../x").is_err());
         assert_eq!(lib.list().len(), 2);
+        let _ = std::fs::remove_dir_all(&lib.root);
+    }
+
+    #[test]
+    fn deleting_a_machine_takes_its_runtime_folder_too() {
+        let lib = temp("run");
+        let mut m = Machine::new("", "Caixa");
+        m.disks[0].size_gb = 1;
+        let m = lib.create(m).unwrap();
+        let run = lib.run_dir(&m.id);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("rede-bloqueada.log"), "1 192.168.0.1 80\n").unwrap();
+        lib.delete(&m.id).unwrap();
+        assert!(!run.exists());
         let _ = std::fs::remove_dir_all(&lib.root);
     }
 

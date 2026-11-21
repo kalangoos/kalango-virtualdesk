@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+/// Why an "internet only" machine does not start without its guard.
+fn no_guard() -> String {
+    tr("The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.").to_string()
+}
+
 /// The tag of the state kept by "Save state and close".
 pub const SAVED_STATE_TAG: &str = "kvd-estado-salvo";
 
@@ -271,6 +276,9 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     if host.qemu.is_none() {
         return Err(tr("QEMU is not installed on this computer (package qemu-system-x86).").into());
     }
+    if m.network == NetworkMode::InternetOnly && host.netguard.is_none() {
+        return Err(no_guard());
+    }
     let paths = run_paths(lib, &m.id);
     std::fs::create_dir_all(&paths.dir).map_err(|e| e.to_string())?;
     use std::os::unix::fs::PermissionsExt;
@@ -300,7 +308,10 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     // USB devices chosen for this machine: only the ones plugged in and that this user can open
     let present = host_usb();
     let mut usb = vec![];
-    for u in &m.usb {
+    // a sandbox copy runs code an agent chose: no device of this computer goes into it, even if listed (defence in
+    // depth; vm.clonar never lists one)
+    let wanted: &[crate::model::UsbDevice] = if m.sandbox_of.is_some() { &[] } else { &m.usb };
+    for u in wanted {
         match present.iter().find(|h| h.vendor == u.vendor && h.product == u.product) {
             Some(h) if h.writable => usb.push((u.vendor.clone(), u.product.clone())),
             Some(h) => notices.push(trf("{d}: no permission to share it (see USB in the settings).", &[("d", h.name.clone())])),
@@ -331,9 +342,7 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     // "internet only": the guard goes into QEMU, or the machine does not start (never a silently open network)
     let guard = match m.network {
         NetworkMode::InternetOnly => {
-            let lib_file = host.netguard.clone().ok_or_else(|| {
-                tr("The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.").to_string()
-            })?;
+            let lib_file = host.netguard.clone().ok_or_else(no_guard)?;
             cmd.env("LD_PRELOAD", &lib_file).env("KALANGO_NETGUARD_LOG", paths.dir.join("rede-bloqueada.log"));
             Some(lib_file)
         }
@@ -873,6 +882,20 @@ mod tests {
             }
         }
         assert!(lines.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn internet_only_without_its_guard_does_not_start() {
+        let d = std::env::temp_dir().join(format!("kvd-guard-{}", std::process::id()));
+        let lib = Library::at(&d);
+        let mut m = Machine::new("g", "G");
+        m.network = NetworkMode::InternetOnly;
+        let mut h = host();
+        h.netguard = None;
+        let e = start(&lib, &m, &h, StartOptions::default()).unwrap_err();
+        assert!(e.contains("libkalango_netguard.so"), "{e}");
+        assert!(!run_paths(&lib, "g").pid.exists(), "nothing was started");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

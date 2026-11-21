@@ -29,6 +29,26 @@ pub struct Policy {
     pub dns: Vec<IpAddr>,
     /// This computer's own addresses (a public address on an interface is still this computer).
     pub host: Vec<IpAddr>,
+    /// The networks this computer reaches directly (each interface's address and prefix length): its neighbours on
+    /// them are the home network even when the addresses are public — an IPv6 /64 from the provider, a public /29.
+    pub nets: Vec<(IpAddr, u8)>,
+}
+
+/// Whether `ip` is inside the network `net`/`len` (both of the same family).
+pub fn in_net(ip: IpAddr, net: IpAddr, len: u8) -> bool {
+    match (canonical(ip), canonical(net)) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let len = len.min(32) as u32;
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let len = len.min(128) as u32;
+            let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
+    }
 }
 
 /// Addresses that are not "the internet": this computer, the home network, and the special ranges.
@@ -95,6 +115,10 @@ pub fn allowed(p: &Policy, ip: IpAddr, port: u16) -> bool {
     if p.host.iter().any(|h| canonical(*h) == ip) {
         return false;
     }
+    // a network of length 0 would be "everything": never one of an interface, and never a reason to refuse it all
+    if p.nets.iter().any(|(n, len)| *len > 0 && in_net(ip, *n, *len)) {
+        return false;
+    }
     match ip {
         IpAddr::V4(a) => !is_local_v4(a),
         IpAddr::V6(a) => !is_local_v6(a),
@@ -139,33 +163,65 @@ unsafe fn target(addr: *const libc::sockaddr, len: libc::socklen_t) -> Option<(I
     }
 }
 
-/// This computer's addresses right now (they change with the Wi-Fi; read at each call — calls are rare: one per new
-/// connection or UDP datagram destination).
-fn host_addrs() -> Vec<IpAddr> {
-    let mut out = vec![];
+/// The prefix length a netmask stands for (its leading ones).
+fn mask_len(mask: IpAddr) -> u8 {
+    match mask {
+        IpAddr::V4(m) => u32::from(m).leading_ones() as u8,
+        IpAddr::V6(m) => u128::from(m).leading_ones() as u8,
+    }
+}
+
+/// This computer's addresses and the networks they sit on, right now.
+fn host_addrs() -> (Vec<IpAddr>, Vec<(IpAddr, u8)>) {
+    let (mut addrs, mut nets) = (vec![], vec![]);
     unsafe {
         let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut list) != 0 {
-            return out;
+            return (addrs, nets);
         }
         let mut cur = list;
+        let size = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
         while !cur.is_null() {
             let ifa = &*cur;
             // getifaddrs gives a whole sockaddr_in or sockaddr_in6 for each family; `target` reads only that much
-            if let Some((ip, _)) = target(ifa.ifa_addr, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t) {
-                out.push(ip);
+            if let Some((ip, _)) = target(ifa.ifa_addr, size) {
+                addrs.push(ip);
+                if let Some((mask, _)) = target(ifa.ifa_netmask, size) {
+                    nets.push((ip, mask_len(mask)));
+                }
             }
             cur = ifa.ifa_next;
         }
         libc::freeifaddrs(list);
     }
-    out
+    (addrs, nets)
 }
 
 #[cfg_attr(test, allow(dead_code))]
-fn current_policy() -> Policy {
+fn read_policy() -> Policy {
     let dns = std::fs::read_to_string("/etc/resolv.conf").map(|t| parse_resolv(&t)).unwrap_or_default();
-    Policy { dns, host: host_addrs() }
+    let (host, nets) = host_addrs();
+    Policy { dns, host, nets }
+}
+
+/// How long a read of the name servers and of the interfaces is kept: a datagram stream (a game, a video call, DNS)
+/// calls sendto thousands of times a second, and reading both each time cost ~0.85 ms per datagram. A network
+/// change (another Wi-Fi) is seen within this time.
+const POLICY_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg_attr(test, allow(dead_code))]
+fn current_policy() -> std::sync::Arc<Policy> {
+    use std::sync::{Arc, Mutex};
+    static CACHE: Mutex<Option<(std::time::Instant, Arc<Policy>)>> = Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_ref() {
+        Some((at, p)) if at.elapsed() < POLICY_TTL => p.clone(),
+        _ => {
+            let p = Arc::new(read_policy());
+            *g = Some((std::time::Instant::now(), p.clone()));
+            p
+        }
+    }
 }
 
 /// Whether a call to `addr` must be refused (and noted in the log VirtualDesk named, for the machine's settings).
@@ -278,7 +334,7 @@ mod tests {
     use super::*;
 
     fn p() -> Policy {
-        Policy { dns: vec!["127.0.0.53".parse().unwrap(), "192.168.0.1".parse().unwrap()], host: vec!["203.0.113.7".parse().unwrap()] }
+        Policy { dns: vec!["127.0.0.53".parse().unwrap(), "192.168.0.1".parse().unwrap()], host: vec!["203.0.113.7".parse().unwrap()], nets: vec![] }
     }
     fn ok(ip: &str, port: u16) -> bool {
         allowed(&p(), ip.parse().unwrap(), port)
@@ -343,6 +399,34 @@ mod tests {
 
     #[test]
     fn this_computer_s_own_addresses_are_found() {
-        assert!(host_addrs().iter().any(|a| a.is_loopback()));
+        let (addrs, nets) = host_addrs();
+        assert!(addrs.iter().any(|a| a.is_loopback()));
+        assert!(nets.iter().any(|(n, len)| n.is_loopback() && (*len == 8 || *len == 128)), "{nets:?}");
+    }
+
+    #[test]
+    fn neighbours_on_this_computer_s_networks_are_not_the_internet() {
+        // an interface with a provider's IPv6 /64 and one on a public /29: their neighbours are the home network
+        let p = Policy {
+            dns: vec![],
+            host: vec!["2001:db8:1:2::10".parse().unwrap(), "198.51.100.10".parse().unwrap()],
+            nets: vec![("2001:db8:1:2::10".parse().unwrap(), 64), ("198.51.100.10".parse().unwrap(), 29), ("::".parse().unwrap(), 0)],
+        };
+        let ok = |ip: &str| allowed(&p, ip.parse().unwrap(), 443);
+        assert!(!ok("2001:db8:1:2::1"), "the router on the /64");
+        assert!(!ok("2001:db8:1:2:abcd:ef01:2345:6789"), "a neighbour on the /64");
+        assert!(!ok("198.51.100.9") && !ok("198.51.100.14"), "neighbours on the /29");
+        assert!(ok("2001:db8:1:3::1"), "the next /64 is the internet");
+        assert!(ok("198.51.100.16"), "past the /29");
+        assert!(ok("2606:4700:4700::1111"), "a /0 network never refuses everything");
+    }
+
+    #[test]
+    fn netmasks_are_prefix_lengths() {
+        assert_eq!(mask_len("255.255.255.0".parse().unwrap()), 24);
+        assert_eq!(mask_len("ffff:ffff:ffff:ffff::".parse().unwrap()), 64);
+        assert!(in_net("10.1.2.3".parse().unwrap(), "10.1.0.0".parse().unwrap(), 16));
+        assert!(!in_net("10.2.0.1".parse().unwrap(), "10.1.0.0".parse().unwrap(), 16));
+        assert!(!in_net("10.1.2.3".parse().unwrap(), "fe80::1".parse().unwrap(), 10), "different families");
     }
 }

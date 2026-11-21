@@ -1,7 +1,9 @@
 {
  " and {n} more": " e mais {n}",
+ "1 attempt to reach your home network refused since it started": "1 tentativa de alcançar a rede de casa recusada desde que ligou",
  "1 change applies at the next start: {l}.": "1 mudança aplica ao religar: {l}.",
  "A disk can only grow.": "Um disco só pode crescer.",
+ "A sandbox copy does not take devices or the GPU of this computer.": "Uma cópia de sandbox não recebe dispositivos nem a GPU deste computador.",
  "Internet and home network": "Internet e rede de casa",
  "Internet only": "Só internet",
  "Memory must be between 256 MB and what this computer has.": "A memória precisa ficar entre 256 MB e o que este computador tem.",

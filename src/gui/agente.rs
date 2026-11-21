@@ -559,7 +559,7 @@ fn finish(ui: &Rc<Ui>, p: &Rc<Panel>) {
     if steps > 0 {
         res.when = crate::model::now();
         if res.detail.is_empty() {
-            res.detail = if steps == 1 { tr("1 step").to_string() } else { trf("{n} steps", &[("n", steps.to_string())]) };
+            res.detail = steps_label(steps);
         }
         ui.agent_results.borrow_mut().insert(0, res);
         save_results(ui);
@@ -840,5 +840,25 @@ mod tests {
         let s = rules(&[a, b, c], &["c".into()], &ups, &HashMap::new(), now);
         let kinds: Vec<_> = s.iter().map(|s| (s.machine.as_str(), s.kind)).collect();
         assert_eq!(kinds, vec![("a", "parada"), ("c", "snapshot")]);
+    }
+}
+
+/// "1 step", "3 steps".
+pub fn steps_label(n: usize) -> String {
+    if n == 1 {
+        tr("1 step").to_string()
+    } else {
+        trf("{n} steps", &[("n", n.to_string())])
+    }
+}
+
+#[cfg(test)]
+mod plural_tests {
+    #[test]
+    fn one_step_is_singular() {
+        // (tests read the English source; the catalog gives the Portuguese)
+        assert_eq!(super::steps_label(1), "1 step");
+        assert_eq!(super::steps_label(3), "3 steps");
+        assert_eq!(crate::i18n::catalog(Some("pt_BR"))["1 step"], "1 passo");
     }
 }

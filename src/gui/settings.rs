@@ -823,11 +823,7 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
         r.append(&icons::icon("shield", "teal", 24));
         let v = vbox(2, "");
         v.append(&line(
-            &if n == 0 {
-                tr("Nothing tried to reach your home network since it started").to_string()
-            } else {
-                trf("{n} attempts to reach your home network refused since it started", &[("n", n.to_string())])
-            },
+            &refused_label(n),
             "ka-texto",
         ));
         if !places.is_empty() {
@@ -869,6 +865,15 @@ pub fn refused(lib: &crate::library::Library, id: &str) -> (usize, String) {
     refused_summary(&text)
 }
 
+/// "Nothing tried…", "1 attempt…", "3 attempts…".
+pub fn refused_label(n: usize) -> String {
+    match n {
+        0 => tr("Nothing tried to reach your home network since it started").to_string(),
+        1 => tr("1 attempt to reach your home network refused since it started").to_string(),
+        _ => trf("{n} attempts to reach your home network refused since it started", &[("n", n.to_string())]),
+    }
+}
+
 fn refused_summary(text: &str) -> (usize, String) {
     let mut places: Vec<String> = vec![];
     let mut n = 0;
@@ -899,5 +904,11 @@ mod refused_tests {
         assert!(s.starts_with("192.168.0.1, 10.0.2.2 ("), "{s}");
         assert!(s.contains("169.254.169.254") && !s.contains("10.0.0.1"), "{s}");
         assert_eq!(super::refused_summary(""), (0, String::new()));
+        assert_eq!(super::refused_label(1), "1 attempt to reach your home network refused since it started");
+        assert!(super::refused_label(3).starts_with("3 attempts"));
+        assert_eq!(
+            crate::i18n::catalog(Some("pt_BR"))["1 attempt to reach your home network refused since it started"],
+            "1 tentativa de alcançar a rede de casa recusada desde que ligou"
+        );
     }
 }

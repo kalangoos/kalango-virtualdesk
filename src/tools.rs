@@ -220,13 +220,18 @@ fn caller() -> String {
 /// Whether this call needs the person's approval first.
 pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String> {
     let t = find(name).ok_or_else(|| trf("unknown tool: {name}", &[("name", name.to_string())]))?;
+    // a network wider than "internet only" for a sandbox copy (made that way, or opened later) asks every time,
+    // whatever the settings say: no "first time" pass, so an agent approved once cannot reach the home network later
+    if let Some(why) = widens_network(name, args) {
+        return Ok((true, why));
+    }
     // a disposable sandbox copy (made by vm.clonar, which asked when the agent got it): what the agent does inside it,
-    // and turning it off or deleting it at the end, does not ask again. Nothing of the person's is in it — so what
-    // would change that still follows the person's choices: sharing a folder of theirs into it, and opening its
-    // network wider than it was made with (from "internet only" to the home network, or from none to any).
+    // and turning it off or deleting it at the end, does not ask again. What crosses between the copy and the
+    // person's things — files copied in or out, a folder shared, a disc image of theirs — follows the person's choices
+    // like on any machine.
     if name != "vm.clonar" && args.get("id").is_some() {
         if let Ok(m) = machine(&Library::open_default(), args) {
-            if m.sandbox_of.is_some() && !widens_sandbox(&m, name, args) {
+            if m.sandbox_of.is_some() && stays_inside(name, args) {
                 return Ok((false, String::new()));
             }
         }
@@ -246,15 +251,34 @@ pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String
     })
 }
 
-/// Whether a call would bring the person's things into a sandbox copy, or open its network wider.
-fn widens_sandbox(m: &Machine, name: &str, args: &Value) -> bool {
+/// Why a call opens a sandbox copy's network wider than "internet only" (None: it does not): `vm.clonar` with the
+/// home network (or a word it does not know), or `vm.ajustes` widening the network of a copy.
+fn widens_network(name: &str, args: &Value) -> Option<String> {
+    let word = args["rede"].as_str().filter(|w| !w.is_empty());
     match name {
-        "vm.pastas" => args["acao"].as_str() == Some("compartilhar"),
-        "vm.ajustes" => args["rede"]
-            .as_str()
-            // an unknown word is refused by the call itself; asking first costs nothing
-            .is_some_and(|w| NetworkMode::from_word(w).is_none_or(|n| n.openness() > m.network.openness())),
-        _ => false,
+        "vm.clonar" => {
+            let mode = word.map(NetworkMode::from_word).unwrap_or(Some(NetworkMode::InternetOnly));
+            mode.is_none_or(|n| n.openness() > NetworkMode::InternetOnly.openness())
+                .then(|| tr("a sandbox copy that reaches your home network and this computer asks every time").to_string())
+        }
+        "vm.ajustes" => {
+            let w = word?;
+            let m = machine(&Library::open_default(), args).ok().filter(|m| m.sandbox_of.is_some())?;
+            NetworkMode::from_word(w)
+                .is_none_or(|n| n.openness() > m.network.openness())
+                .then(|| tr("opening the network of a sandbox copy asks every time").to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a call on a sandbox copy stays inside it (nothing of the person's goes in or comes out).
+fn stays_inside(name: &str, args: &Value) -> bool {
+    match name {
+        "vm.pastas" => args["acao"].as_str() != Some("compartilhar"),
+        "vm.copiar_arquivo" => false,
+        "vm.ajustes" => args.get("cd").is_none_or(|c| c.is_null()),
+        _ => true,
     }
 }
 
@@ -531,13 +555,7 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
         return Err(tr("The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.").into());
     }
     let mut m = lib.clone_machine(&src, &name)?;
-    m.sandbox_of = Some(src.id.clone());
-    m.shared.clear(); // no folder of the person goes along
-    m.network = network;
-    if network != NetworkMode::Nat {
-        // nothing of the copy listens on the home network either
-        m.forwards.clear();
-    }
+    let memory_ok = make_sandbox(&mut m, &src.id, network);
     lib.save(&m)?;
     let copied_ms = t0.elapsed().as_millis() as u64;
     let mut started = false;
@@ -546,7 +564,9 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
     if let Some(key) = a["snapshot"].as_str().filter(|k| !k.is_empty()).map(str::to_string).or(latest) {
         let key = key.as_str();
         let snap = m.snapshot(key).or_else(|| m.snapshots.iter().find(|s| s.name == key)).cloned().ok_or_else(|| trf("there is no snapshot “{s}”", &[("s", key.to_string())]))?;
-        let r = if snap.with_memory {
+        // a template drawn by this computer's GPU (virgl) has that card in its memory: the copy, with the plain card,
+        // starts from the snapshot's disk instead (it boots)
+        let r = if snap.with_memory && memory_ok {
             qemu::snapshot_load(lib, &m, host, &snap.tag, true).map_err(qemu::explain_snapshot)
         } else {
             qemu::snapshot_load(lib, &m, host, &snap.tag, false).and_then(|_| qemu::start_or_resume(lib, &m, host).map(|_| ()))
@@ -563,10 +583,32 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
         started = true;
     }
     Ok(Out {
-        value: json!({ "id": m.id, "modelo": src.id, "ligada": started, "rede": network.word(), "copia_ms": copied_ms, "pronta_ms": t0.elapsed().as_millis() as u64 }),
+        value: json!({ "id": m.id, "modelo": src.id, "ligada": started, "rede": network.word(), "com_memoria": memory_ok, "copia_ms": copied_ms, "pronta_ms": t0.elapsed().as_millis() as u64 }),
         summary: trf("disposable copy {n} of {t}", &[("n", m.name.clone()), ("t", src.name.clone())]),
         inverse: None,
     })
+}
+
+/// What a sandbox copy keeps of its template: nothing of the person's and nothing of this computer's hardware — no
+/// shared folder, no USB device of this computer, no microphone, no clipboard shared with this computer, no GPU of
+/// this computer (passthrough, a slice of one, or virgl drawn by it) — and the network asked for (forwarded ports
+/// only with the home network). Returns whether the template's snapshots with memory still load (not when the
+/// template's card was virgl: the copy has the plain one).
+pub fn make_sandbox(m: &mut Machine, template: &str, network: NetworkMode) -> bool {
+    m.sandbox_of = Some(template.to_string());
+    m.shared.clear();
+    m.usb.clear();
+    m.microphone = false;
+    // (the clipboard channel is never in a snapshot: snapshots are taken with it unplugged)
+    m.clipboard = false;
+    let memory_ok = m.gpu != crate::model::GpuMode::Shared3d;
+    m.gpu = crate::model::GpuMode::Basic;
+    m.gpu_device = None;
+    m.network = network;
+    if network != NetworkMode::Nat {
+        m.forwards.clear();
+    }
+    memory_ok
 }
 
 fn snapshot(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
@@ -922,6 +964,38 @@ mod tests {
     }
 
     #[test]
+    fn a_sandbox_copy_takes_nothing_of_the_person_s_or_of_this_computer() {
+        use crate::model::{GpuMode, PortForward, SharedFolder, UsbDevice};
+        let mut m = Machine::new("modelo", "modelo");
+        m.shared.push(SharedFolder { path: "/home/x/Documentos".into(), tag: "docs".into(), read_only: false });
+        m.usb.push(UsbDevice { vendor: "0781".into(), product: "5581".into(), name: "Pendrive".into() });
+        m.forwards.push(PortForward { proto: "tcp".into(), host: 2222, guest: 22, label: String::new() });
+        m.microphone = true;
+        m.clipboard = true;
+        m.gpu = GpuMode::Dedicated;
+        m.gpu_device = Some("0000:0c:00.0".into());
+        let mut c = m.clone();
+        assert!(make_sandbox(&mut c, "modelo", NetworkMode::InternetOnly));
+        assert_eq!(c.sandbox_of.as_deref(), Some("modelo"));
+        assert!(c.shared.is_empty() && c.usb.is_empty() && c.forwards.is_empty());
+        assert!(!c.microphone && !c.clipboard);
+        assert_eq!((c.gpu, c.gpu_device.clone()), (GpuMode::Basic, None));
+        assert_eq!(c.network, NetworkMode::InternetOnly);
+        // "no network" is kept in the copy's own file, so it survives a cold restart
+        let mut n = m.clone();
+        make_sandbox(&mut n, "modelo", NetworkMode::None);
+        assert_eq!(n.network, NetworkMode::None);
+        let back: Machine = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(back.network, NetworkMode::None);
+        // with the home network the forwarded ports stay; a virgl template boots its copy instead
+        let mut h = m.clone();
+        h.gpu = GpuMode::Shared3d;
+        assert!(!make_sandbox(&mut h, "modelo", NetworkMode::Nat));
+        assert_eq!(h.forwards.len(), 1);
+        assert_eq!(h.gpu, GpuMode::Basic);
+    }
+
+    #[test]
     fn the_person_s_choices_decide_who_asks() {
         let d = std::env::temp_dir().join(format!("kvd-tools-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &d);
@@ -946,15 +1020,24 @@ mod tests {
         lib.save(&sand).unwrap();
         lib.save(&Machine::new("minha", "minha")).unwrap();
         set_ask("executar", Ask::Always).unwrap();
-        for t in ["vm.executar", "vm.copiar_arquivo", "vm.desligar", "vm.apagar"] {
-            assert!(!needs_approval(t, &json!({"id": "caixa-1"})).unwrap().0, "{t} on a sandbox copy");
+        for t in ["vm.executar", "vm.desligar", "vm.apagar", "vm.snapshot", "vm.captura_de_tela"] {
+            assert!(!needs_approval(t, &json!({"id": "caixa-1", "acao": "tirar"})).unwrap().0, "{t} on a sandbox copy");
         }
-        // …but bringing the person's folders in, or opening its network wider, follows the person's choices
+        // …but what crosses between the copy and the person's things follows the person's choices ("always" here)
         sand.network = NetworkMode::InternetOnly;
         lib.save(&sand).unwrap();
+        for (t, a) in [
+            ("vm.copiar_arquivo", json!({"id": "caixa-1", "de": "/tmp/x", "para": "/root/x"})),
+            ("vm.copiar_arquivo", json!({"id": "caixa-1", "de": "/root/x", "para": "/tmp/x", "sentido": "da_maquina"})),
+            ("vm.pastas", json!({"id": "caixa-1", "acao": "compartilhar", "caminho": "/tmp"})),
+        ] {
+            assert!(needs_approval(t, &a).unwrap().0, "{t} {a}");
+        }
         set_ask("ajustes", Ask::Always).unwrap();
-        assert!(needs_approval("vm.pastas", &json!({"id": "caixa-1", "acao": "compartilhar", "caminho": "/tmp"})).unwrap().0);
+        assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "cd": "/tmp/x.iso"})).unwrap().0, "a disc image of the person's");
         assert!(!needs_approval("vm.pastas", &json!({"id": "caixa-1", "acao": "parar", "etiqueta": "x"})).unwrap().0);
+        // opening its network wider asks every time, even when the person said "never" for settings
+        set_ask("ajustes", Ask::Never).unwrap();
         assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "nat"})).unwrap().0, "internet only → home network");
         assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "casa"})).unwrap().0);
         assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "wifi"})).unwrap().0);
@@ -963,6 +1046,17 @@ mod tests {
         sand.network = NetworkMode::None;
         lib.save(&sand).unwrap();
         assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "rede": "internet"})).unwrap().0, "none → internet");
+        // a copy with the home network asks every time, even after this program's first copy was approved
+        std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/kalangod-agent");
+        set_ask("clonar", Ask::FirstTime).unwrap();
+        remember("clonar");
+        assert!(!needs_approval("vm.clonar", &json!({"id": "modelo"})).unwrap().0, "internet only: the first time was enough");
+        assert!(!needs_approval("vm.clonar", &json!({"id": "modelo", "rede": "nenhuma"})).unwrap().0);
+        for w in ["nat", "casa", "wifi"] {
+            assert!(needs_approval("vm.clonar", &json!({"id": "modelo", "rede": w})).unwrap().0, "clonar {w}");
+        }
+        set_ask("clonar", Ask::Never).unwrap();
+        assert!(needs_approval("vm.clonar", &json!({"id": "modelo", "rede": "nat"})).unwrap().0, "even with never");
         assert!(needs_approval("vm.executar", &json!({"id": "minha"})).unwrap().0, "the person's own machine still asks");
         assert!(needs_approval("vm.apagar", &json!({"id": "minha"})).unwrap().0);
         let _ = std::fs::remove_dir_all(&d);
