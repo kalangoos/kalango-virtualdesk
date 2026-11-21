@@ -47,6 +47,11 @@ cargo test --release       # testes automáticos
   ligadas quando o computador entra numa rede assim. Só uma máquina marcada como "Modelo para sandboxes" (Ajustes ›
   Geral) pode ser copiada por um agente pedindo só na primeira vez. O QEMU vem só das pastas do sistema
   (`/usr/bin`…), e uma máquina cujo QEMU carrega código de fora das pastas do sistema é desligada.
+- O que entra numa cópia de sandbox ou sai dela (arquivos, CD, pastas, dispositivos, microfone, área de
+  transferência, rede maior que "só internet") pergunta toda vez: a aprovação da "primeira vez" nas máquinas da
+  pessoa não vale para a cópia. Só "nunca" escolhido explicitamente para as cópias (`"copias": {"<grupo>": "nunca"}`
+  em `$XDG_CONFIG_HOME/kalango/virtualdesk/agentes.json`) dispensa a pergunta. O CD só aceita imagem de disco (ISO
+  9660, UDF ou tabela de partições).
 - Máquinas: `$XDG_DATA_HOME/kalango/virtualdesk/maquinas/<máquina>/` (`machine.json`, `disk.qcow2`, variáveis
   UEFI, imagens dos snapshots). Imagens baixadas: `…/virtualdesk/imagens/`.
 - Sockets de cada máquina ligada: `$XDG_RUNTIME_DIR/kalango-virtualdesk/`.
