@@ -186,3 +186,34 @@ def when_chip(parent, x, y, kind, extra=""):
     """How a setting takes effect: 'na hora' (live), 'ao religar' (next boot) or 'indisponível' (with the reason)."""
     t, col = WHEN[kind]
     return chip(parent, x, y, t + (f" · {extra}" if extra else ""), col, 0.16 if col != "muted" else 0.08)
+
+
+# the settings' side list as the app has it (src/gui/settings.rs SECTIONS), Tela included
+APP_SECTIONS = [("info", "Geral"), ("cpu", "Processador e memória"), ("disk", "Discos"), ("display", "Tela"), ("layers", "Vídeo e GPU"),
+                ("power", "Inicialização"), ("network", "Rede"), ("usb", "USB"), ("folder", "Pastas compartilhadas"),
+                ("clip", "Área de transferência"), ("volume", "Som e câmera"), ("snapshot", "Snapshots")]
+
+
+def app_side(screen, active):
+    """Replaces a settings screen's side list ("Seções") by the app's sections, with `active` selected."""
+    def find_side(n):
+        for c in n.get("children", []):
+            if c.get("name") == "Seções":
+                return c, n
+            r = find_side(c)
+            if r:
+                return r
+        return None
+    old, parent = find_side(children(screen, 6))
+    x, y = old["x"], old["y"]
+    cmd("edit.delete", {"ids": [old["id"]]})
+    S = frame(parent["id"], x, y, 260, 12 * 42, "Seções")
+    for i, (g, lab) in enumerate(APP_SECTIONS):
+        it = inst("side_item_sel" if lab == active else "side_item", S, 0, i * 42, {"Rótulo": lab}, w=260)
+        cmd("component.detach", {"ids": [it]})
+        for v in children(it, 1)["children"]:
+            if v["type"] == "VECTOR":
+                cmd("edit.delete", {"ids": [v["id"]]})
+        ic = icon(it, g, 6, 7, "text" if lab == active else "muted")
+        cmd("node.reparent", {"ids": [ic], "parent": it, "index": 0})
+    return S

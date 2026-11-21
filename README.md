@@ -38,7 +38,10 @@ cargo test --release       # testes automáticos
   pode carregar dados até esse servidor.
 - Mudanças nas máquinas pela linha de comando (`kalango-virtualdesk ferramenta vm.…`) vêm só do kalangod, com uma prova
   de uso único que ele confirma no socket dele; sem ela (um script, um conector que saiu do slice dos agentes) são
-  recusadas, e de dentro do slice dos agentes o programa só lê. A pessoa muda as máquinas na janela.
+  recusadas, e de dentro do slice dos agentes o programa só lê. A pessoa muda as máquinas na janela. No sistema, a
+  prova é conferida no kalangod de root (`/run/kalango/mcp.sock`); numa sessão de desenvolvimento sem ele, vale o
+  socket de `KALANGOD_SOCKET` respondido por um programa chamado kalangod do mesmo usuário — o que um programa desse
+  usuário poderia imitar: a proteção completa é a do sistema instalado.
 - Um agente (chamado pelo kalangod) nunca liga uma máquina com rede numa rede que a pessoa deixou sem agentes: o
   `qemu::start`, por onde passa todo início, recusa; e o kalangod desliga as cópias de sandbox com rede que estiverem
   ligadas quando o computador entra numa rede assim. Só uma máquina marcada como "Modelo para sandboxes" (Ajustes ›

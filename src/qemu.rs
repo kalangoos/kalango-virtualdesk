@@ -973,17 +973,34 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
     if !m.saved_state {
         return start(lib, m, host, StartOptions::default());
     }
-    let card = recorded_card(lib, &m.id, SAVED_STATE_TAG);
-    let n = start(lib, m, host, StartOptions { paused: true, sound_card: card })?;
-    let mut q = qmp(lib, &m.id)?;
-    patient(lib, m, &mut q);
-    let off = vdagent_off(&mut q, m);
-    let loaded = q
-        .execute("snapshot-load", Some(json!({ "job-id": "load-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
-        .and_then(|_| q.wait_job("load-state", job_wait(m)));
-    if off {
-        vdagent_on(&mut q);
+    // the sound card the state was saved with — or, an older state without the record, each card in turn
+    let cards = match recorded_card(lib, &m.id, SAVED_STATE_TAG) {
+        Some(c) => vec![c],
+        None => SoundCard::candidates(m),
+    };
+    let mut notes = vec![];
+    let mut loaded: Result<(), String> = Err(String::new());
+    for (i, card) in cards.iter().enumerate() {
+        if is_running(lib, &m.id) {
+            kill(lib, &m.id)?;
+        }
+        notes = start(lib, m, host, StartOptions { paused: true, sound_card: Some(*card) })?;
+        let mut q = qmp(lib, &m.id)?;
+        patient(lib, m, &mut q);
+        let off = vdagent_off(&mut q, m);
+        loaded = q
+            .execute("snapshot-load", Some(json!({ "job-id": "load-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
+            .and_then(|_| q.wait_job("load-state", job_wait(m)));
+        if off {
+            vdagent_on(&mut q);
+        }
+        match &loaded {
+            Ok(()) => break,
+            Err(e) if devices_differ(e) && i + 1 < cards.len() => continue,
+            Err(_) => break,
+        }
     }
+    let mut q = qmp(lib, &m.id)?;
     unplug_cable(&mut q, m);
     // a state that did not load leaves the machine half-way: it starts over from the firmware (a cold boot)
     if loaded.is_err() {
@@ -995,10 +1012,9 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
     let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-state", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
     let _ = q.wait_job("del-state", Duration::from_secs(120));
     match loaded {
-        Ok(()) => Ok(n),
-        // the state did not load (the settings changed since?): the machine starts fresh, and says so
-        Err(e) => Ok([n, vec![trf("The saved state could not be resumed ({e}); the machine started fresh.", &[("e", e)])]].concat()),
-        // (a state taken with other devices than now: see the snapshot's sound card above)
+        Ok(()) => Ok(notes),
+        // the state did not load with any sound card (the settings changed since?): the machine starts fresh, and says
+        Err(e) => Ok([notes, vec![trf("The saved state could not be resumed ({e}); the machine started fresh.", &[("e", e)])]].concat()),
     }
 }
 

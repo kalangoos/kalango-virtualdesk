@@ -43,6 +43,10 @@ def row(g, y, w, a, b=None, ctl=None, value=None, sep=True, glyph=None, when=Non
         t = text(g, 0, y + (10 if b else 2), value, 12, 500, "text2")
         tw = children(t, 0)["width"]
         cmd("node.set", {"ids": [t], "x": w - 16 - tw})
+    elif ctl and ctl.startswith("danger:"):
+        bb = button(g, 0, y + (4 if b else -6), ctl[7:], "danger")
+        bw = children(bb, 0)["width"]
+        cmd("node.set", {"ids": [bb], "x": w - 16 - bw})
     elif ctl and ctl.startswith("btn:"):
         bb = button(g, 0, y + (4 if b else -6), ctl[4:], "secondary")
         bw = children(bb, 0)["width"]
@@ -80,8 +84,9 @@ for t in [n["id"] for n in nodes if n.get("characters") == "Ajustes · Laborató
     cmd("node.set", {"ids": [t], "characters": "Ajustes · Alpine de testes"})
 for t in [n["id"] for n in nodes if n.get("characters") == "Máquinas › Laboratório KalangoOS 0.3 · rodando"]:
     cmd("node.set", {"ids": [t], "characters": "Máquinas › Alpine de testes · desligada"})
-# the side list: Geral is the section shown
-for item in [n["id"] for n in nodes if n.get("name") == "Item lateral"]:
+# the side list: the app's sections, Geral the one shown
+app_side(new, "Geral")
+for item in []:
     kids = children(item, 1).get("children", [])
     label = [c for c in kids if c.get("name") == "Rótulo"]
     if not label:
@@ -104,7 +109,7 @@ row(s, 40, W, "Modelo para sandboxes", "Agentes podem fazer cópias descartávei
     ctl="on", sep=False, glyph="shield", when="agora")
 # delete
 d = group(content, 304, 434, W, 90, "APAGAR")
-row(d, 40, W, "Apagar esta máquina", "O disco, os snapshots e os ajustes vão embora.", ctl="btn:Apagar…", sep=False)
+row(d, 40, W, "Apagar esta máquina", "O disco, os snapshots e os ajustes vão embora.", ctl="danger:Apagar…", sep=False)
 
 annotate(
     new,

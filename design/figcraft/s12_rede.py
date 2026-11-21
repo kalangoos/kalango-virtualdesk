@@ -95,8 +95,9 @@ icon(usb, "shield", 12, 40, "teal")
 text(usb, 44, 42, "Uma cópia de sandbox não recebe dispositivos deste computador.", 13, 400, "text2", name="sem usb")
 text(usb, 44, 61, "Nem pendrives, nem câmera, nem microfone: o que ela roda foi escolhido por um agente.", 11, 400, "dim", name="sem usb · por quê")
 cmd("node.set", {"ids": [usb], "height": 302})
-# the side list: Rede is the section shown
-for item in by_name(nodes, "Item lateral"):
+# the side list: the app's sections, Rede the one shown
+app_side(new, "Rede")
+for item in []:
     kids = children(item, 1).get("children", [])
     label = [c for c in kids if c.get("name") == "Rótulo"]
     if not label:

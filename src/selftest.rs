@@ -843,6 +843,15 @@ fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), 
         format!("{r:?} · {card} · {} ms", t0.elapsed().as_millis()),
     )?;
     check("and that card is now recorded", qemu::recorded_card(lib, id, &tag7) == Some(qemu::SoundCard::None), String::new())?;
+    // the same for a saved state ("save state and close") of an older VirtualDesk: resumed with the card that fits
+    qemu::save_state_and_close(lib, &lib.load(id)?)?;
+    let mut ms = lib.load(id)?;
+    ms.saved_state = true;
+    lib.save(&ms)?;
+    let _ = std::fs::remove_file(lib.dir(id).join("placas-de-som.json"));
+    let notes = qemu::start_or_resume(lib, &lib.load(id)?, host)?;
+    let card = std::fs::read_to_string(qemu::run_paths(lib, id).dir.join("placa-de-som")).unwrap_or_default();
+    check("an older saved state resumes with the card it was saved with", notes.is_empty() && card == qemu::SoundCard::None.word(), format!("{notes:?} · {card}"))?;
     qemu::kill(lib, id)?;
     println!("all network modes checked");
     Ok(())

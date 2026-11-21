@@ -219,11 +219,18 @@ fn caller() -> String {
 
 /// Whether this call needs the person's approval first.
 pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String> {
+    decide(name, args).map(|(ask, why, _)| (ask, why))
+}
+
+/// Whether a call asks, why, and whether it asks only because it is this program's first time for the tool's group
+/// (the one case an approved call is remembered for: a call that did not ask — a sandbox copy's own work, a call the
+/// person allows without asking — never counts as the first time).
+fn decide(name: &str, args: &Value) -> Result<(bool, String, bool), String> {
     let t = find(name).ok_or_else(|| trf("unknown tool: {name}", &[("name", name.to_string())]))?;
     // a network wider than "internet only" for a sandbox copy (made that way, or opened later) asks every time,
     // whatever the settings say: no "first time" pass, so an agent approved once cannot reach the home network later
     if let Some(why) = widens_network(name, args) {
-        return Ok((true, why));
+        return Ok((true, why, false));
     }
     // a disposable sandbox copy (made by vm.clonar, which asked when the agent got it): what the agent does inside it,
     // and turning it off or deleting it at the end, does not ask again. Anything else connects the copy — which
@@ -236,10 +243,10 @@ pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String
         if let Ok(m) = machine(&Library::existing_default(), args) {
             if m.sandbox_of.is_some() {
                 if let Some(why) = connects_senses(name, args) {
-                    return Ok((true, why));
+                    return Ok((true, why, false));
                 }
                 if stays_inside(name, args) {
-                    return Ok((false, String::new()));
+                    return Ok((false, String::new(), false));
                 }
                 crossing = Some(crossing_reason(&m));
             }
@@ -249,25 +256,25 @@ pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String
     if let Some(why) = crossing {
         // the person's choice decides whether it asks; the reason says why it matters here
         return Ok(match a {
-            Ask::Never => (false, String::new()),
+            Ask::Never => (false, String::new(), false),
             Ask::FirstTime => {
                 let seen = policy_file()["aprovados"][t.group].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(&caller())));
-                (!seen, if seen { String::new() } else { why })
+                (!seen, if seen { String::new() } else { why }, !seen)
             }
-            _ => (true, why),
+            _ => (true, why, false),
         });
     }
     let a = ask_for(t.group);
     Ok(match a {
-        Ask::Never => (false, String::new()),
-        Ask::Always => (true, tr("you asked to be asked every time").to_string()),
+        Ask::Never => (false, String::new(), false),
+        Ask::Always => (true, tr("you asked to be asked every time").to_string(), false),
         Ask::WhenGoingBack => {
             let back = args["acao"].as_str() == Some("voltar") || args["acao"].as_str() == Some("apagar");
-            (back, if back { tr("going back to a snapshot loses what changed since").to_string() } else { String::new() })
+            (back, if back { tr("going back to a snapshot loses what changed since").to_string() } else { String::new() }, false)
         }
         Ask::FirstTime => {
             let seen = policy_file()["aprovados"][t.group].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(&caller())));
-            (!seen, if seen { String::new() } else { tr("the first time this program asks for it").to_string() })
+            (!seen, if seen { String::new() } else { tr("the first time this program asks for it").to_string() }, !seen)
         }
     })
 }
@@ -421,6 +428,9 @@ fn describe(lib: &Library, m: &Machine) -> Value {
 }
 
 pub fn run(lib: &Library, name: &str, a: &Value) -> Result<Out, String> {
+    // asked (and so approved by the person, through kalangod) because it was this program's first time? decided
+    // before the call changes anything
+    let first_time = decide(name, a).is_ok_and(|d| d.2);
     let host = Host::detect(lib);
     let r = match name {
         "vm.listar" => {
@@ -542,7 +552,7 @@ pub fn run(lib: &Library, name: &str, a: &Value) -> Result<Out, String> {
         }
         _ => Err(trf("unknown tool: {name}", &[("name", name.to_string())])),
     };
-    if r.is_ok() {
+    if r.is_ok() && first_time {
         if let Some(t) = find(name) {
             remember(t.group);
         }
@@ -1056,6 +1066,47 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
 mod tests {
     use super::*;
 
+    /// The tests that point the settings and the library elsewhere (process-wide variables) run one at a time.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn only_a_call_that_asked_the_first_time_is_remembered() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("kvd-lembrar-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &d);
+        std::env::set_var("KALANGO_VIRTUALDESK_DIR", d.join("maquinas"));
+        std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/agente-lembrar");
+        let lib = Library::open_default();
+        let mut c = Machine::new("caixa-l", "caixa-l");
+        c.sandbox_of = Some("modelo".into());
+        lib.save(&c).unwrap();
+        lib.save(&Machine::new("minha-l", "minha-l")).unwrap();
+        set_ask("ajustes", Ask::FirstTime).unwrap();
+        set_ask("ligar", Ask::FirstTime).unwrap();
+        let iso = d.join("disco.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let cd = json!({"id": "caixa-l", "cd": iso});
+        // 1. a disc image of the person's into the copy asks (and the person says no: it does not run)
+        assert!(needs_approval("vm.ajustes", &cd).unwrap().0);
+        // 2. the copy's own processors: no asking, and it runs
+        assert!(!needs_approval("vm.ajustes", &json!({"id": "caixa-l", "cpus": 1})).unwrap().0);
+        run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "cpus": 1})).unwrap();
+        // 3. the same disc image still asks: step 2 was not an approval
+        assert!(needs_approval("vm.ajustes", &cd).unwrap().0, "a call that did not ask is not the first time");
+        // 4. the microphone of the person's own machine still asks
+        assert!(needs_approval("vm.ajustes", &json!({"id": "minha-l", "microfone": true})).unwrap().0);
+        // turning a copy on (its own work) never counts as the first "ligar" for the person's machines
+        let d_ligar = decide("vm.ligar", &json!({"id": "caixa-l"})).unwrap();
+        assert!(!d_ligar.0 && !d_ligar.2);
+        assert!(needs_approval("vm.ligar", &json!({"id": "minha-l"})).unwrap().0);
+        // an approved first time is remembered (decided before it runs)
+        assert!(decide("vm.ajustes", &json!({"id": "minha-l", "cpus": 1})).unwrap().2);
+        run(&lib, "vm.ajustes", &json!({"id": "minha-l", "cpus": 1})).unwrap();
+        assert!(!needs_approval("vm.ajustes", &json!({"id": "minha-l", "cpus": 1})).unwrap().0);
+        std::env::remove_var("KALANGO_CHAMADOR");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_copy_is_checked_whatever_key_names_it() {
         let d = std::env::temp_dir().join(format!("kvd-chave-{}", std::process::id()));
@@ -1147,6 +1198,7 @@ mod tests {
 
     #[test]
     fn the_person_s_choices_decide_who_asks() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("kvd-tools-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &d);
         // the test's own library from the start (a question about a machine reads the library)

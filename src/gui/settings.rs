@@ -303,7 +303,7 @@ fn switch(on: bool) -> gtk::Switch {
 
 fn general(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine) {
     let g = group(tr("General"));
-    let (fb, e, _) = field(tr("Name"), &m.name, "", Some("display"));
+    let (fb, e, _) = field(tr("Name"), &m.name, tr("Shown in the library and in the dock"), Some("display"));
     let (u, pp) = (ui.clone(), p.clone());
     e.connect_changed(move |e| {
         let t = e.text().trim().to_string();
@@ -832,7 +832,17 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
         add.append(&hp);
         add.append(&label("→", "ka-fraco"));
         add.append(&gp);
-        let b = link(tr("+ Forward port"));
+        // the editor shows when asked ("+ Forward port", as frames 09 and 34 draw it)
+        add.set_visible(false);
+        let open = link(tr("+ Forward port"));
+        {
+            let (add, me) = (add.clone(), open.clone());
+            open.connect_clicked(move |_| {
+                add.set_visible(true);
+                me.set_visible(false);
+            });
+        }
+        let b = button(tr("Forward"), "");
         let (u, pp) = (ui.clone(), p.clone());
         b.connect_clicked(move |_| {
             let (h, gg) = (hp.value() as u16, gp.value() as u16);
@@ -849,6 +859,7 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
             build(&u, &pp);
         });
         add.append(&b);
+        g.append(&open);
         g.append(&add);
     }
     // "internet only" at work: what the machine tried to reach and was refused, since it started
