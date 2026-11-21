@@ -1,6 +1,6 @@
 //! Building blocks shared by the screens, after the Design System's components (classes in assets/css/base.css).
 
-use super::{icons, theme};
+use super::icons;
 use gtk::prelude::*;
 use gtk::{glib, Align, Orientation};
 use kalango_movimento as mov;
@@ -311,7 +311,8 @@ pub fn group(title: &str) -> gtk::Box {
 
 /// Adds rows to a group with the hairlines between them.
 pub fn group_add(g: &gtk::Box, row: &impl IsA<gtk::Widget>) {
-    if g.last_child().is_some_and(|w| !w.has_css_class("ka-caps")) {
+    // (no line under the title, alone or with its chip)
+    if g.last_child().is_some_and(|w| !w.has_css_class("ka-caps") && !w.has_css_class("ka-caps-linha")) {
         let s = separator();
         s.set_margin_top(10);
         s.set_margin_bottom(10);

@@ -304,6 +304,8 @@ pub fn resize_disk(path: &Path, size_gb: u64) -> Result<(), String> {
 pub struct DiskInfo {
     pub virtual_size: u64,
     pub actual_size: u64,
+    /// (read from qemu-img with the sizes; kept for checks)
+    #[allow(dead_code)]
     pub format: String,
 }
 
@@ -338,8 +340,10 @@ pub struct Host {
     /// /dev/kvm exists and this user can open it
     pub kvm: bool,
     /// /dev/kvm exists (but maybe without permission)
+    #[allow(dead_code)]
     pub kvm_device: bool,
     pub qemu: Option<String>,
+    #[allow(dead_code)]
     pub qemu_img: bool,
     pub ovmf_code: Option<PathBuf>,
     pub ovmf_vars: Option<PathBuf>,

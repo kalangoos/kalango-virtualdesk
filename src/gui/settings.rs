@@ -155,6 +155,21 @@ fn set(ui: &Rc<Ui>, p: &Rc<Page>, s: Setting) {
     }
 }
 
+/// A group whose title has a chip beside it (when its settings take effect), as the frames draw it.
+fn group_with_chip(title: &str, when: &str, token: &str) -> gtk::Box {
+    let g = group(title);
+    if let Some(c) = g.first_child() {
+        g.remove(&c);
+        let h = hbox(8, "ka-caps-linha");
+        c.set_margin_bottom(0);
+        h.append(&c);
+        h.append(&chip(when, token));
+        h.set_margin_bottom(10);
+        g.prepend(&h);
+    }
+    g
+}
+
 /// A chip next to a setting's title: "na hora", "ao religar" or "indisponível · why".
 fn mark(row: &gtk::Box, kind: &str, why: &str) {
     let (t, tok) = match kind {
@@ -312,7 +327,7 @@ fn general(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine) {
         }
     });
     g.append(&fb);
-    let (fb, e, _) = field(tr("System"), &m.os, "", None);
+    let (fb, e, _) = field(tr("System"), &m.os, "", Some("display"));
     fb.set_margin_top(12);
     let (u, pp) = (ui.clone(), p.clone());
     e.connect_changed(move |e| {
@@ -603,7 +618,7 @@ fn choose_iso(ui: &Rc<Ui>, p: &Rc<Page>, id: &str) {
 
 fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     // shared folders
-    let g = group(&format!("{} · {}", tr("Shared folders"), tr("at the next start")));
+    let g = group_with_chip(tr("Shared folders"), tr("at the next start"), "gold");
     if m.shared.is_empty() && m.sandbox_of.is_some() {
         let l = para(tr("None. A sandbox copy takes none of your folders; sharing one asks for your approval."), "ka-texto-medio");
         l.set_margin_bottom(8);
@@ -793,11 +808,14 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     mark(&r, "religar", "");
     group_add(&g, &r);
     if m.network != NetworkMode::None {
-        let c = caps(&format!(
-            "{} · {}",
-            tr("Forwarded ports"),
-            if m.network == NetworkMode::InternetOnly { tr("on this computer only") } else { tr("applies now") }
-        ));
+        // the caption and its chip "applies now" (frames 09 and 34)
+        let c = hbox(8, "");
+        c.append(&caps(&if m.network == NetworkMode::InternetOnly {
+            format!("{} · {}", tr("Forwarded ports"), tr("on this computer only"))
+        } else {
+            tr("Forwarded ports").to_string()
+        }));
+        c.append(&chip(tr("applies now"), "teal"));
         c.set_margin_top(14);
         c.set_margin_bottom(8);
         g.append(&c);

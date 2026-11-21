@@ -57,5 +57,6 @@
  "there is already a machine called “{n}”": "já existe uma máquina chamada “{n}”",
  "unknown (kalangod did not answer)": "desconhecida (o kalangod não respondeu)",
  "{d}: no permission to share it (see USB in the settings).": "{d}: sem permissão para compartilhar (veja USB nos ajustes).",
+ "{f} is not a disc image (.iso with ISO 9660 or UDF, or a raw disk image)": "{f} não é uma imagem de disco (.iso com ISO 9660 ou UDF, ou uma imagem de disco bruta)",
  "{p} is not this user's own folder.": "{p} não é uma pasta só deste usuário."
 }

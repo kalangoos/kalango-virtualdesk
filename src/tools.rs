@@ -252,17 +252,12 @@ fn decide(name: &str, args: &Value) -> Result<(bool, String, bool), String> {
             }
         }
     }
-    let a = ask_for(t.group);
     if let Some(why) = crossing {
-        // the person's choice decides whether it asks; the reason says why it matters here
-        return Ok(match a {
-            Ask::Never => (false, String::new(), false),
-            Ask::FirstTime => {
-                let seen = policy_file()["aprovados"][t.group].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(&caller())));
-                (!seen, if seen { String::new() } else { why }, !seen)
-            }
-            _ => (true, why, false),
-        });
+        // something of the person's crossing into or out of a copy that reaches the internet: never the "first time"
+        // memory of ordinary calls (an approval on the person's own machine is not one for this), and never written to
+        // it. It asks every time, unless the person chose "never" for copies explicitly (copias.GROUP in the file)
+        let never = policy_file()["copias"][t.group].as_str() == Some(Ask::Never.id());
+        return Ok(if never { (false, String::new(), false) } else { (true, why, false) });
     }
     let a = ask_for(t.group);
     Ok(match a {
@@ -595,8 +590,8 @@ fn create(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
     }
     if let Some(iso) = a["iso"].as_str().filter(|i| !i.is_empty()) {
         let p = std::fs::canonicalize(iso).map_err(|e| format!("{iso}: {e}"))?;
-        if !p.is_file() {
-            return Err(trf("{f} is not a disc image", &[("f", iso.to_string())]));
+        if !is_disc_image(&p) {
+            return Err(trf("{f} is not a disc image (.iso with ISO 9660 or UDF, or a raw disk image)", &[("f", iso.to_string())]));
         }
         if m.os.is_empty() {
             m.os = crate::oslogo::iso_label(&p).unwrap_or_default();
@@ -676,6 +671,26 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
         summary: trf("disposable copy {n} of {t}", &[("n", m.name.clone()), ("t", src.name.clone())]),
         inverse: None,
     })
+}
+
+/// Whether a file is a disc image: an .iso, .img or .raw whose contents say so — ISO 9660 ("CD001") or UDF ("BEA01",
+/// "NSR02", "NSR03") in the volume descriptors at 32 KB, or a partition table (MBR signature, GPT header).
+pub fn is_disc_image(p: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "iso" | "img" | "raw") || !p.is_file() {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let mut head = [0u8; 1024];
+    let n = f.read(&mut head).unwrap_or(0);
+    let mbr = n >= 512 && head[510] == 0x55 && head[511] == 0xAA;
+    let gpt = n >= 520 && &head[512..520] == b"EFI PART";
+    let mut vd = [0u8; 6];
+    let iso_udf = f.seek(SeekFrom::Start(0x8000)).is_ok()
+        && f.read_exact(&mut vd).is_ok()
+        && matches!(&vd[1..6], b"CD001" | b"BEA01" | b"NSR02" | b"NSR03");
+    iso_udf || ((ext == "img" || ext == "raw" || ext == "iso") && (mbr || gpt))
 }
 
 /// Whether a new copy's name would be another machine's id or name (a tool naming it would then mean that one).
@@ -827,9 +842,20 @@ fn adjust(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
             .filter(|c| !c.is_empty())
             .map(|c| std::fs::canonicalize(c).map(|p| p.display().to_string()).map_err(|e| format!("{c}: {e}")))
             .transpose()?;
+        // only a disc image goes into the CD/DVD drive: any other file of the person's would be read by the machine
+        if let Some(f) = &iso {
+            if !is_disc_image(Path::new(f)) {
+                return Err(trf("{f} is not a disc image (.iso with ISO 9660 or UDF, or a raw disk image)", &[("f", f.clone())]));
+            }
+        }
         changes.push(("cd".into(), Setting::Cdrom(iso), json!(m.cdrom.clone().unwrap_or_default())));
     }
     if let Some(n) = a["novo_nome"].as_str().filter(|n| !n.trim().is_empty()) {
+        // a new name never another machine's (a tool naming that one would mean this one)
+        let others: Vec<Machine> = lib.list().into_iter().filter(|x| x.id != m.id).collect();
+        if name_taken(&others, n.trim()) {
+            return Err(trf("there is already a machine called “{n}”", &[("n", n.trim().to_string())]));
+        }
         changes.push(("novo_nome".into(), Setting::Name(n.trim().to_string()), json!(m.name)));
     }
     if changes.is_empty() {
@@ -1103,6 +1129,22 @@ mod tests {
         assert!(decide("vm.ajustes", &json!({"id": "minha-l", "cpus": 1})).unwrap().2);
         run(&lib, "vm.ajustes", &json!({"id": "minha-l", "cpus": 1})).unwrap();
         assert!(!needs_approval("vm.ajustes", &json!({"id": "minha-l", "cpus": 1})).unwrap().0);
+        // …and is never an approval for something crossing into a copy: the disc image still asks, every time
+        assert!(needs_approval("vm.ajustes", &cd).unwrap().0, "the person's own machine's approval does not cover the copy");
+        let dc = decide("vm.ajustes", &cd).unwrap();
+        assert!(dc.0 && !dc.2, "a crossing never counts as a first time");
+        // even when the person said "never" for settings in general; only "never" for copies, explicitly, does
+        set_ask("ajustes", Ask::Never).unwrap();
+        assert!(needs_approval("vm.ajustes", &cd).unwrap().0);
+        let mut v = policy_file();
+        v["copias"]["ajustes"] = json!("nunca");
+        std::fs::write(policy_path(), v.to_string()).unwrap();
+        assert!(!needs_approval("vm.ajustes", &cd).unwrap().0, "the person's explicit choice for copies");
+        // a new name that is another machine's is refused
+        assert!(run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "novo_nome": "minha-l"})).is_err());
+        assert!(run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "novo_nome": "caixa-l"})).is_ok(), "its own name");
+        // and a file that is not a disc image never goes in
+        assert!(run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "cd": iso})).err().unwrap_or_default().contains("disc image"));
         std::env::remove_var("KALANGO_CHAMADOR");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1120,6 +1162,28 @@ mod tests {
         assert!(machine(&lib, &json!({"id": "copia", "maquina": "minha"})).is_err(), "two machines named at once");
         assert!(machine(&lib, &json!({"nome": "copia"})).is_err(), "nome is never which machine (vm.clonar's new name)");
         assert!(machine(&lib, &json!({})).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_disc_images_go_into_the_drive() {
+        let d = std::env::temp_dir().join(format!("kvd-disco-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mk = |name: &str, at: usize, magic: &[u8]| {
+            let mut b = vec![0u8; 0x8000 + 2048];
+            b[at..at + magic.len()].copy_from_slice(magic);
+            let p = d.join(name);
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+        assert!(is_disc_image(&mk("alpine.iso", 0x8001, b"CD001")), "ISO 9660");
+        assert!(is_disc_image(&mk("dvd.iso", 0x8001, b"NSR02")), "UDF");
+        assert!(is_disc_image(&mk("disco.img", 510, &[0x55, 0xAA])), "a disk with a partition table");
+        assert!(!is_disc_image(&mk("senhas.iso", 0, b"segredo")), "an .iso that is not one");
+        assert!(!is_disc_image(&mk("documento.pdf", 0x8001, b"CD001")), "not an image's name");
+        std::fs::write(d.join("chaves.txt"), "ssh-ed25519 AAAA").unwrap();
+        assert!(!is_disc_image(&d.join("chaves.txt")));
+        assert!(!is_disc_image(&d.join("nao-existe.iso")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

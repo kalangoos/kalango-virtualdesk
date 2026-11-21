@@ -55,6 +55,8 @@ pub struct Shared {
     pub clipboard_wanted: bool,
     pub ext_keys: bool,
     pub ext_clipboard: bool,
+    /// the desktop name the server gave (RFB ServerInit)
+    #[allow(dead_code)]
     pub name: String,
     /// the connection ended (the machine turned off, or an error)
     pub closed: Option<String>,

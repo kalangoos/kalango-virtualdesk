@@ -313,13 +313,10 @@ fn counts(ui: &Ui) -> (usize, usize, usize, usize) {
 }
 
 fn matches(ui: &Ui, f: Filter, id: &str) -> bool {
-    match (f, ui.state(id)) {
-        (Filter::All, _) => true,
-        (Filter::Running, RunState::Running | RunState::Busy) => true,
-        (Filter::Paused, RunState::Paused) => true,
-        (Filter::Off, RunState::Off) => true,
-        _ => false,
-    }
+    matches!(
+        (f, ui.state(id)),
+        (Filter::All, _) | (Filter::Running, RunState::Running | RunState::Busy) | (Filter::Paused, RunState::Paused) | (Filter::Off, RunState::Off)
+    )
 }
 
 fn rebuild_filters(ui: &Rc<Ui>, pg: &Rc<Page>) {

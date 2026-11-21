@@ -148,6 +148,25 @@ items = [n for n in tree(open_sel) if n.get("type") == "TEXT"]
 for t, s in zip(items, ["Só internet", "Internet e rede de casa", "Só internet", "Sem rede"]):
     cmd("node.set", {"ids": [t["id"]], "characters": s})
 
+# sound and camera, as the app shows them under USB and Network (a copy's sound plays here; its microphone is off)
+def parent_of(root, nid):
+    def walk(n):
+        for c in n.get("children", []):
+            if c["id"] == nid:
+                return n
+            r = walk(c)
+            if r:
+                return r
+        return None
+    return walk(children(root, 8))
+
+
+usb_now = children(usb, 0)
+holder = parent_of(new, usb)["id"]
+som = settings_group(holder, usb_now["x"], usb_now["y"] + usb_now["height"] + 16, 1108, 136, "SOM E CÂMERA")
+settings_row(som, 40, 1108, "Som da máquina", "sai pelos alto-falantes deste computador", ctl="on", glyph="volume", when="religar")
+settings_row(som, 96, 1108, "Microfone", "a máquina ouve o microfone deste computador", ctl="off", sep=False, glyph="mic", when="religar")
+
 annotate(
     new,
     "Rede da máquina, em Ajustes › Rede (ao religar). Três modos: 'Internet e rede de casa' (NAT: alcança o roteador, a "
