@@ -492,8 +492,7 @@ fn settings_steps(lib: &Library, host: &Host, id: &str, iso: &Path) -> Result<()
     let cl = cmdline(lib, id);
     check("BIOS: no UEFI firmware", !cl.contains("pflash"), String::new())?;
     check("no network: restricted", cl.contains("restrict=on"), String::new())?;
-    let net = qemu::monitor(lib, id, "info network").unwrap_or_default();
-    check("no network: cable unplugged", net.contains("link down") || net.contains("link_down"), net.trim().replace('\n', " | "))?;
+    // (the cable unplugged is checked from inside the guest by --testar-rede: QEMU's monitor does not show it)
     let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
     step("boots with BIOS", wait_screen(&s, Duration::from_secs(60)))?;
     s.sender.close();
@@ -767,5 +766,72 @@ fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), 
     }
     qemu::kill(lib, id)?;
     println!("all network modes checked");
+    Ok(())
+}
+
+/// `kalango-virtualdesk --testar-baixar <pasta>`: the download of a free system, as the "Sistemas para baixar" page
+/// does it (catalog::resolve, then catalog::Download into `<pasta>`): first from a stand-in server on this computer
+/// (a good file is kept; a file that does not match the SHA-256 is deleted), then Alpine "virt" (about 70 MB) from its
+/// official server, checked against the published SHA-256.
+pub fn downloads(dir: &Path) -> Result<(), String> {
+    use crate::catalog;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    // the stand-in: one file, HEAD and GET
+    let body: Vec<u8> = (0..1_048_576u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let src = dir.join("origem.iso");
+    std::fs::write(&src, &body).map_err(|e| e.to_string())?;
+    let good = catalog::sha256_file(&src)?;
+    let size = body.len() as u64;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let url = format!("http://{}/imagem.iso", server.local_addr().map_err(|e| e.to_string())?);
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        for c in server.incoming().flatten() {
+            let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = r.read_line(&mut first);
+            let mut l = String::new();
+            while r.read_line(&mut l).map(|n| n > 2).unwrap_or(false) {
+                l.clear();
+            }
+            let mut w = c;
+            let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            if first.starts_with("GET") {
+                let _ = w.write_all(&body);
+            }
+        }
+    });
+    let wait = |mut d: catalog::Download| -> Result<std::path::PathBuf, String> {
+        let t0 = Instant::now();
+        loop {
+            if let Some(r) = d.poll() {
+                return r;
+            }
+            if t0.elapsed() > Duration::from_secs(600) {
+                d.cancel();
+                return Err("took more than 10 minutes".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let d = catalog::Download::start(&url, &dir.join("boa.iso"), &good)?;
+    step("stand-in: size known before", if d.total == size { Ok(d.total.to_string()) } else { Err(d.total.to_string()) })?;
+    let p = wait(d)?;
+    step("stand-in: checked and kept", if p.exists() && catalog::sha256_file(&p)? == good { Ok(p.display().to_string()) } else { Err("missing".into()) })?;
+    let bad = dir.join("ruim.iso");
+    let r = wait(catalog::Download::start(&url, &bad, &"0".repeat(64))?);
+    let part_gone = !dir.join("ruim.iso.part").exists() && !bad.exists();
+    step("stand-in: a file that does not match is deleted", if r.is_err() && part_gone { Ok(r.unwrap_err()) } else { Err(format!("{r:?}")) })?;
+    // the real one, small
+    let e = catalog::CATALOG.iter().find(|e| e.id == "alpine").ok_or("no alpine in the catalog")?;
+    let t0 = Instant::now();
+    let (url, file, sha) = catalog::resolve(e)?;
+    step("Alpine: found on its server", Ok(format!("{url} · sha256 {}…", &sha[..12])))?;
+    let p = wait(catalog::Download::start(&url, &dir.join(&file), &sha)?)?;
+    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    step("Alpine: downloaded and checked", Ok(format!("{} MB in {:.1} s", size >> 20, t0.elapsed().as_secs_f64())))?;
+    println!("downloads checked");
     Ok(())
 }

@@ -66,6 +66,19 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
+    if args.get(1).map(String::as_str) == Some("--testar-baixar") {
+        let Some(dir) = args.get(2) else {
+            eprintln!("uso: kalango-virtualdesk --testar-baixar <pasta>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::downloads(std::path::Path::new(dir)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                println!("FAIL {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if args.get(1).map(String::as_str) == Some("--testar-rede") {
         let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
             eprintln!("uso: kalango-virtualdesk --testar-rede <pasta> <imagem.iso>");

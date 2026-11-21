@@ -26,6 +26,9 @@ cargo test --release       # testes automáticos
 
 ## Onde ficam as coisas
 
+- Rede de cada máquina: NAT (internet e rede de casa), só internet (o padrão das cópias de sandbox: o
+  `libkalango_netguard.so`, instalado em `~/.local/lib/kalango-virtualdesk/`, entra no QEMU e recusa a rede de casa e
+  este computador; sem ele a máquina não liga) ou sem rede.
 - Máquinas: `$XDG_DATA_HOME/kalango/virtualdesk/maquinas/<máquina>/` (`machine.json`, `disk.qcow2`, variáveis
   UEFI, imagens dos snapshots). Imagens baixadas: `…/virtualdesk/imagens/`.
 - Sockets de cada máquina ligada: `$XDG_RUNTIME_DIR/kalango-virtualdesk/`.
@@ -38,6 +41,11 @@ cargo test --release       # testes automáticos
 - `kalango-virtualdesk --selftest <pasta> <imagem.iso>` passa por todo o motor com um QEMU de verdade numa
   biblioteca dentro de `<pasta>`: liga, tela por VNC, teclado, pasta 9p, agente do convidado, pausa, snapshot com
   memória e volta, estado salvo, clonar, apagar. Com o Alpine "virt" leva cerca de um minuto.
+- `--testar-rede <pasta> <imagem.iso>`: os três modos de rede testados de dentro da máquina (NAT alcança um servidor
+  neste computador; "só internet" e "sem rede" não; a internet responde com "só internet"). `--testar-baixar <pasta>`:
+  o download de um sistema (servidor de mentira na própria máquina, SHA-256 certo e errado, e o Alpine "virt" de
+  verdade, ~70 MB). `--testar-ajustes`, `--testar-gpu` e `--testar-integrado` cobrem os ajustes, o 3D e o modo
+  integrado.
 - Variáveis para testar sem tocar nas suas máquinas: `KALANGO_VIRTUALDESK_DIR=<pasta>` (a biblioteca),
   `KALANGO_VIRTUALDESK_PAGINA=<página>`, `KALANGO_VIRTUALDESK_TEMA=claro|escuro`,
   `KALANGO_VIRTUALDESK_TAMANHO=1500x910`, `KALANGO_VIRTUALDESK_CAPTURA=<arquivo.png>` (+ `_CAPTURA_SAIR`).

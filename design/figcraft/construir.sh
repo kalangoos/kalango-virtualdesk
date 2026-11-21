@@ -30,3 +30,4 @@ python3 s09_claro.py
 python3 s11_redesenho.py apps 2160 14070
 python3 s11_redesenho.py desempenho 4320 14070
 python3 s11_redesenho.py claro
+python3 s12_rede.py 4320 15470
