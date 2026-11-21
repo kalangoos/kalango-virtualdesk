@@ -360,7 +360,7 @@ pub fn run(lib: &Library, name: &str, a: &Value) -> Result<Out, String> {
         "vm.listar" => {
             let l: Vec<Value> = lib.list().iter().map(|m| describe(lib, m)).collect();
             let n = l.len();
-            Ok(out(json!({ "maquinas": l }), trf("{n} machines", &[("n", n.to_string())])))
+            Ok(out(json!({ "maquinas": l }), machines_label(n)))
         }
         "vm.criar" => create(lib, &host, a),
         "vm.ligar" => {
@@ -482,6 +482,15 @@ pub fn run(lib: &Library, name: &str, a: &Value) -> Result<Out, String> {
         }
     }
     r
+}
+
+/// "1 machine", "3 machines" (the summary of vm.listar in the timeline).
+fn machines_label(n: usize) -> String {
+    if n == 1 {
+        tr("1 machine").to_string()
+    } else {
+        trf("{n} machines", &[("n", n.to_string())])
+    }
 }
 
 fn png_size(p: &Path) -> Option<(u32, u32)> {
@@ -946,6 +955,12 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_summary_says_one_machine() {
+        assert_eq!(machines_label(1), "1 machine");
+        assert_eq!(machines_label(2), "2 machines");
+    }
 
     #[test]
     fn base64_round_trips() {
