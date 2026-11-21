@@ -41,7 +41,7 @@
  "Look at the shared folders": "Olhar as pastas compartilhadas",
  "Look at the snapshots": "Olhar os snapshots",
  "Make a disposable copy for a sandbox": "Fazer uma cópia descartável para uma sandbox",
- "Makes a disposable copy of a machine (a template) for an agent's sandbox, starting from a snapshot": "Faz uma cópia descartável de uma máquina (um modelo) para a sandbox de um agente, começando de um snapshot",
+ "Makes a disposable copy of a machine (a template) for an agent's sandbox, starting from a snapshot": "faz uma cópia descartável de uma máquina (um modelo) para a sandbox de um agente, começando de um snapshot",
  "Pause the machine": "Pausar a máquina",
  "Pauses a running machine": "pausa uma máquina ligada",
  "Reads or changes a machine's processors, memory, network, sound, CD…": "lê e muda processadores, memória, rede, som, CD…",

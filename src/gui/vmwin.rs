@@ -549,7 +549,12 @@ fn fill_devices(ui: &Rc<Ui>, w: &Rc<Win>, c: &gtk::Box) {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
-    let r = device_row("network", if m.network == crate::model::NetworkMode::Nat { tr("Internet (NAT)") } else { tr("No network") }, &sub, "muted");
+    let net = match m.network {
+        crate::model::NetworkMode::Nat => tr("Internet (NAT)"),
+        crate::model::NetworkMode::InternetOnly => tr("Internet only"),
+        crate::model::NetworkMode::None => tr("No network"),
+    };
+    let r = device_row("network", net, &sub, "muted");
     c.append(&r);
     c.append(&popover_sep());
     c.append(&caps(tr("Sound and camera")));

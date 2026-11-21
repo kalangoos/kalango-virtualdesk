@@ -228,7 +228,10 @@ fn build(ui: &Rc<Ui>, p: &Rc<Page>) {
     p.building.set(true);
     let (words, _, _) = super::library_page::state_words(ui, &m);
     p.title.set_text(&trf("Settings · {n}", &[("n", m.name.clone())]));
-    p.sub.set_text(&format!("{} › {} · {}", tr("Machines"), m.name, words.to_lowercase()));
+    p.sub.set_text(&match &m.sandbox_of {
+        Some(t) => format!("{} › {} · {} · {}", tr("Machines"), m.name, trf("disposable copy of {t}", &[("t", t.clone())]), words.to_lowercase()),
+        None => format!("{} › {} · {}", tr("Machines"), m.name, words.to_lowercase()),
+    });
     let sec = p.section.borrow().clone();
     let group_of = SECTIONS.iter().find(|s| s.0 == sec).map(|s| s.1).unwrap_or("hw");
     // the sections (the Design System's Item lateral)
@@ -581,6 +584,11 @@ fn choose_iso(ui: &Rc<Ui>, p: &Rc<Page>, id: &str) {
 fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     // shared folders
     let g = group(&format!("{} · {}", tr("Shared folders"), tr("at the next start")));
+    if m.shared.is_empty() && m.sandbox_of.is_some() {
+        let l = para(tr("None. A sandbox copy takes none of your folders; sharing one asks for your approval."), "ka-texto-medio");
+        l.set_margin_bottom(8);
+        g.append(&l);
+    }
     for (i, s) in m.shared.iter().enumerate() {
         let r = hbox(10, "ka-poco ka-linha-pasta");
         r.append(&icons::icon("folder", "accent", 24));
@@ -729,19 +737,33 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     row2.append(&g);
     // network
     let g = group(tr("Network"));
-    let mode = select(&[tr("NAT").to_string(), tr("No network").to_string()], if m.network == NetworkMode::Nat { 0 } else { 1 });
+    // the three modes, in this order in the selector (the Design System's "Seletor")
+    const MODES: [NetworkMode; 3] = [NetworkMode::Nat, NetworkMode::InternetOnly, NetworkMode::None];
+    let mode = select(
+        &[tr("Internet and home network").to_string(), tr("Internet only").to_string(), tr("No network").to_string()],
+        MODES.iter().position(|x| *x == m.network).unwrap_or(0),
+    );
     mode.set_size_request(200, -1);
     let (u, pp) = (ui.clone(), p.clone());
     mode.connect_selected_notify(move |d| {
-        let n = if d.selected() == 0 { NetworkMode::Nat } else { NetworkMode::None };
+        let n = MODES.get(d.selected() as usize).copied().unwrap_or_default();
         set(&u, &pp, Setting::Network(n));
         build(&u, &pp);
     });
-    let r = setting_row(tr("Mode"), tr("The machine reaches the internet through this computer"), None, Some(mode.upcast_ref()));
+    let what = match m.network {
+        NetworkMode::Nat => tr("Reaches the internet, your home network and this computer"),
+        NetworkMode::InternetOnly => tr("Without your home network and this computer"),
+        NetworkMode::None => tr("No connection; the cable is unplugged"),
+    };
+    let r = setting_row(tr("Mode"), what, None, Some(mode.upcast_ref()));
     mark(&r, "religar", "");
     group_add(&g, &r);
-    if m.network == NetworkMode::Nat {
-        let c = caps(&format!("{} · {}", tr("Forwarded ports"), tr("applies now")));
+    if m.network != NetworkMode::None {
+        let c = caps(&format!(
+            "{} · {}",
+            tr("Forwarded ports"),
+            if m.network == NetworkMode::InternetOnly { tr("on this computer only") } else { tr("applies now") }
+        ));
         c.set_margin_top(14);
         c.set_margin_bottom(8);
         g.append(&c);
@@ -790,6 +812,30 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
         add.append(&b);
         g.append(&add);
     }
+    // "internet only" at work: what the machine tried to reach and was refused, since it started
+    if m.network == NetworkMode::InternetOnly && running {
+        let (n, places) = refused(&ui.lib, &m.id);
+        let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+        sep.set_margin_top(14);
+        sep.set_margin_bottom(10);
+        g.append(&sep);
+        let r = hbox(10, "");
+        r.append(&icons::icon("shield", "teal", 24));
+        let v = vbox(2, "");
+        v.append(&line(
+            &if n == 0 {
+                tr("Nothing tried to reach your home network since it started").to_string()
+            } else {
+                trf("{n} attempts to reach your home network refused since it started", &[("n", n.to_string())])
+            },
+            "ka-texto",
+        ));
+        if !places.is_empty() {
+            v.append(&line(&places, "ka-fraco2"));
+        }
+        r.append(&v);
+        g.append(&r);
+    }
     row2.append(&g);
     p.content.append(&row2);
     // sound
@@ -814,4 +860,44 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     group_add(&g, &r);
     let _ = cpus_label;
     p.content.append(&g);
+}
+
+/// The "internet only" guard's log of a running machine: how many calls it refused, and where they went (the first
+/// three places; this computer's own 127.0.0.1 is 10.0.2.2 inside the machine).
+pub fn refused(lib: &crate::library::Library, id: &str) -> (usize, String) {
+    let text = std::fs::read_to_string(crate::qemu::run_paths(lib, id).dir.join("rede-bloqueada.log")).unwrap_or_default();
+    refused_summary(&text)
+}
+
+fn refused_summary(text: &str) -> (usize, String) {
+    let mut places: Vec<String> = vec![];
+    let mut n = 0;
+    for l in text.lines() {
+        let Some(ip) = l.split_whitespace().nth(1) else { continue };
+        n += 1;
+        let p = if ip.starts_with("127.") || ip == "::1" { format!("10.0.2.2 ({})", tr("this computer")) } else { ip.to_string() };
+        if !places.contains(&p) {
+            places.push(p);
+        }
+    }
+    let more = places.len().saturating_sub(3);
+    places.truncate(3);
+    let mut s = places.join(", ");
+    if more > 0 {
+        s.push_str(&trf(" and {n} more", &[("n", more.to_string())]));
+    }
+    (n, s)
+}
+
+#[cfg(test)]
+mod refused_tests {
+    #[test]
+    fn the_guard_log_is_summed_up() {
+        let log = "1 192.168.0.1 80\n2 127.0.0.1 18977\n3 127.0.0.1 53\n4 169.254.169.254 80\n5 10.0.0.1 80\n6 172.17.0.1 80\n";
+        let (n, s) = super::refused_summary(log);
+        assert_eq!(n, 6);
+        assert!(s.starts_with("192.168.0.1, 10.0.2.2 ("), "{s}");
+        assert!(s.contains("169.254.169.254") && !s.contains("10.0.0.1"), "{s}");
+        assert_eq!(super::refused_summary(""), (0, String::new()));
+    }
 }

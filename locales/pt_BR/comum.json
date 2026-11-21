@@ -230,7 +230,6 @@
  "The machine is off": "A máquina está desligada",
  "The machine must be off. Its snapshots come along.": "A máquina precisa estar desligada. Os snapshots vão junto.",
  "The machine only takes what it needs up to this limit.": "A máquina só usa o que precisa até esse limite.",
- "The machine reaches the internet through this computer": "A máquina sai pela internet daqui",
  "The machine was asked to shut down.": "A máquina recebeu o pedido para desligar.",
  "The machine was not created": "A máquina não foi criada",
  "The machine's guest agent did not answer (is qemu-guest-agent installed in it?).": "O agente da máquina não respondeu (o qemu-guest-agent está instalado nela?).",

@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! pagina maquinas            # shows a page
+//! ajustes-de <id> network    # a machine's settings at a section (cpu, folder, network…)
 //! clicar Ligar               # the first visible button labelled (or with the tooltip) "Ligar"
 //! clicar-em <id> Ligar       # the same, inside the card of machine <id>
 //! esperar 2000               # milliseconds
@@ -117,6 +118,15 @@ pub fn run(ui: &Rc<Ui>, file: PathBuf) {
                 "pagina" => {
                     ui.go(rest);
                     true
+                }
+                // a machine's settings at a section (its glyph: cpu, folder, network…), as its card's menu opens them
+                "ajustes-de" => {
+                    let (id, section) = rest.split_once(' ').unwrap_or((rest, "cpu"));
+                    let ok = ui.machine(id).is_some();
+                    if ok {
+                        super::settings::open_section(&ui, id, section);
+                    }
+                    ok
                 }
                 "clicar" | "clicar-em" | "clicar-principal" => {
                     let (scope, text) =
