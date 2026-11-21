@@ -66,6 +66,14 @@ pub const TOOLS: &[Tool] = &[
         read_only: false,
         destructive: false,
     },
+    Tool {
+        name: "vm.clonar",
+        group: "clonar",
+        description: n_("Makes a disposable copy of a machine (a template) for an agent's sandbox, starting from a snapshot"),
+        risk: 2,
+        read_only: false,
+        destructive: false,
+    },
     Tool { name: "vm.pausar", group: "ligar", description: n_("Pauses a running machine"), risk: 2, read_only: false, destructive: false },
     Tool { name: "vm.continuar", group: "ligar", description: n_("Continues a paused machine"), risk: 2, read_only: false, destructive: false },
     Tool {
@@ -163,6 +171,7 @@ pub const GROUPS: &[(&str, Ask)] = &[
     ("ajustes", Ask::FirstTime),
     ("ligar", Ask::FirstTime),
     ("snapshot", Ask::WhenGoingBack),
+    ("clonar", Ask::FirstTime),
     ("criar", Ask::Always),
     ("pastas", Ask::Always),
     ("copiar_arquivo", Ask::Always),
@@ -211,6 +220,15 @@ fn caller() -> String {
 /// Whether this call needs the person's approval first.
 pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String> {
     let t = find(name).ok_or_else(|| trf("unknown tool: {name}", &[("name", name.to_string())]))?;
+    // a disposable sandbox copy (made by vm.clonar, which asked when the agent got it): what the agent does inside it,
+    // and turning it off or deleting it at the end, does not ask again. Nothing of the person's is in it.
+    if name != "vm.clonar" && args.get("id").is_some() {
+        if let Ok(m) = machine(&Library::open_default(), args) {
+            if m.sandbox_of.is_some() {
+                return Ok((false, String::new()));
+            }
+        }
+    }
     let a = ask_for(t.group);
     Ok(match a {
         Ask::Never => (false, String::new()),
@@ -377,6 +395,7 @@ pub fn run(lib: &Library, name: &str, a: &Value) -> Result<Out, String> {
             Ok(out(json!({ "apagada": m.id }), trf("deleted {n}", &[("n", m.name)])))
         }
         "vm.snapshot" => snapshot(lib, &host, a),
+        "vm.clonar" => clone_template(lib, &host, a),
         "vm.ajustes" => adjust(lib, &host, a),
         "vm.pastas" => folders(lib, &host, a),
         "vm.executar" => {
@@ -474,6 +493,59 @@ fn create(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
         ),
         value: describe(lib, &m),
         inverse: inv("vm.apagar", json!({ "id": m.id })),
+    })
+}
+
+/// A disposable copy of a template machine for a sandbox: its disks (with their snapshots) are copied — a reflink on
+/// filesystems that have it, so it is instant and takes no space until it changes — and, with `snapshot`, it starts
+/// right where that snapshot was (memory included: no boot). The template itself never changes.
+fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
+    let t0 = std::time::Instant::now();
+    let src = machine(lib, a)?;
+    if qemu::is_running(lib, &src.id) {
+        return Err(tr("Turn the template machine off before copying it.").into());
+    }
+    let name = a["nome"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| format!("sandbox-{}", &crate::model::now().to_string()[6..]));
+    let mut m = lib.clone_machine(&src, &name)?;
+    m.sandbox_of = Some(src.id.clone());
+    m.shared.clear(); // no folder of the person goes along
+    // the devices stay as in the snapshot (restoring memory needs the same machine); "no network" unplugs the card
+    let unplug = a["rede"].as_str() == Some("nenhuma");
+    lib.save(&m)?;
+    let copied_ms = t0.elapsed().as_millis() as u64;
+    let mut started = false;
+    // no snapshot named: the template's latest one with memory (a ready machine in under a second), if it has one
+    let latest = m.snapshots.iter().rev().find(|s| s.with_memory).map(|s| s.tag.clone());
+    if let Some(key) = a["snapshot"].as_str().filter(|k| !k.is_empty()).map(str::to_string).or(latest) {
+        let key = key.as_str();
+        let snap = m.snapshot(key).or_else(|| m.snapshots.iter().find(|s| s.name == key)).cloned().ok_or_else(|| trf("there is no snapshot “{s}”", &[("s", key.to_string())]))?;
+        let r = if snap.with_memory {
+            qemu::snapshot_load(lib, &m, host, &snap.tag, true).map_err(qemu::explain_snapshot)
+        } else {
+            qemu::snapshot_load(lib, &m, host, &snap.tag, false).and_then(|_| qemu::start_or_resume(lib, &m, host).map(|_| ()))
+        };
+        if let Err(e) = r {
+            let _ = qemu::kill(lib, &m.id);
+            let _ = lib.delete(&m.id);
+            return Err(e);
+        }
+        if unplug && m.network == NetworkMode::Nat {
+            let mut q = qemu::qmp(lib, &m.id)?;
+            q.execute("set_link", Some(json!({"name": "net0", "up": false})))?;
+        }
+        let mut mm = lib.load(&m.id)?;
+        mm.current_snapshot = Some(snap.tag.clone());
+        mm.last_run = Some(crate::model::now());
+        lib.save(&mm)?;
+        started = true;
+    } else if unplug {
+        m.network = NetworkMode::None;
+        lib.save(&m)?;
+    }
+    Ok(Out {
+        value: json!({ "id": m.id, "modelo": src.id, "ligada": started, "copia_ms": copied_ms, "pronta_ms": t0.elapsed().as_millis() as u64 }),
+        summary: trf("disposable copy {n} of {t}", &[("n", m.name.clone()), ("t", src.name.clone())]),
+        inverse: None,
     })
 }
 
@@ -745,6 +817,10 @@ pub fn schema(name: &str) -> Value {
             &["nome"],
         ),
         "vm.ligar" | "vm.pausar" | "vm.continuar" | "vm.apagar" | "vm.captura_de_tela" => p(json!({"id": id}), &["id"]),
+        "vm.clonar" => p(
+            json!({"id": id, "nome": {"type": "string"}, "snapshot": {"type": "string", "description": "tag or name of the snapshot to start from"}, "rede": {"type": "string", "enum": ["nat", "nenhuma"]}}),
+            &["id"],
+        ),
         "vm.desligar" => p(json!({"id": id, "forcar": {"type": "boolean"}, "espera_s": {"type": "integer", "minimum": 1, "maximum": 300}}), &["id"]),
         "vm.snapshot" => p(
             json!({"id": id, "acao": {"type": "string", "enum": ["listar", "tirar", "voltar", "apagar"]}, "nome": {"type": "string"}, "tag": {"type": "string"}}),
@@ -846,6 +922,19 @@ mod tests {
         assert!(!needs_approval("vm.ligar", &json!({})).unwrap().0, "not again");
         std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/outro");
         assert!(needs_approval("vm.ligar", &json!({})).unwrap().0, "another program asks again");
+        // a sandbox copy: what the agent does in it, and deleting it at the end, does not ask again
+        std::env::set_var("KALANGO_VIRTUALDESK_DIR", d.join("maquinas"));
+        let lib = Library::open_default();
+        let mut sand = Machine::new("caixa-1", "caixa-1");
+        sand.sandbox_of = Some("modelo".into());
+        lib.save(&sand).unwrap();
+        lib.save(&Machine::new("minha", "minha")).unwrap();
+        set_ask("executar", Ask::Always).unwrap();
+        for t in ["vm.executar", "vm.copiar_arquivo", "vm.desligar", "vm.apagar"] {
+            assert!(!needs_approval(t, &json!({"id": "caixa-1"})).unwrap().0, "{t} on a sandbox copy");
+        }
+        assert!(needs_approval("vm.executar", &json!({"id": "minha"})).unwrap().0, "the person's own machine still asks");
+        assert!(needs_approval("vm.apagar", &json!({"id": "minha"})).unwrap().0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
