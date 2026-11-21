@@ -220,6 +220,15 @@ fn caller() -> String {
 /// Whether this call needs the person's approval first.
 pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String> {
     let t = find(name).ok_or_else(|| trf("unknown tool: {name}", &[("name", name.to_string())]))?;
+    // a disposable sandbox copy (made by vm.clonar, which asked when the agent got it): what the agent does inside it,
+    // and turning it off or deleting it at the end, does not ask again. Nothing of the person's is in it.
+    if name != "vm.clonar" && args.get("id").is_some() {
+        if let Ok(m) = machine(&Library::open_default(), args) {
+            if m.sandbox_of.is_some() {
+                return Ok((false, String::new()));
+            }
+        }
+    }
     let a = ask_for(t.group);
     Ok(match a {
         Ask::Never => (false, String::new()),
@@ -910,6 +919,19 @@ mod tests {
         assert!(!needs_approval("vm.ligar", &json!({})).unwrap().0, "not again");
         std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/outro");
         assert!(needs_approval("vm.ligar", &json!({})).unwrap().0, "another program asks again");
+        // a sandbox copy: what the agent does in it, and deleting it at the end, does not ask again
+        std::env::set_var("KALANGO_VIRTUALDESK_DIR", d.join("maquinas"));
+        let lib = Library::open_default();
+        let mut sand = Machine::new("caixa-1", "caixa-1");
+        sand.sandbox_of = Some("modelo".into());
+        lib.save(&sand).unwrap();
+        lib.save(&Machine::new("minha", "minha")).unwrap();
+        set_ask("executar", Ask::Always).unwrap();
+        for t in ["vm.executar", "vm.copiar_arquivo", "vm.desligar", "vm.apagar"] {
+            assert!(!needs_approval(t, &json!({"id": "caixa-1"})).unwrap().0, "{t} on a sandbox copy");
+        }
+        assert!(needs_approval("vm.executar", &json!({"id": "minha"})).unwrap().0, "the person's own machine still asks");
+        assert!(needs_approval("vm.apagar", &json!({"id": "minha"})).unwrap().0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
