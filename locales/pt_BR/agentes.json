@@ -94,6 +94,7 @@
  "continued {n}": "continuou {n}",
  "copied {f} into {m}:{t}": "copiou {f} para {m}:{t}",
  "copied {m}:{f} to {t}": "copiou {m}:{f} para {t}",
+ "copying a machine that is not marked as a template for sandboxes asks every time": "copiar uma máquina que não está marcada como modelo para sandboxes pede sempre",
  "created {n} ({c} CPUs, {mem})": "criou {n} ({c} CPUs, {mem})",
  "deleted snapshot {s} of {m}": "apagou o snapshot {s} de {m}",
  "deleted {n}": "apagou {n}",

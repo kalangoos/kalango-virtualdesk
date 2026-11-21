@@ -10,8 +10,25 @@ use crate::model::{slug, Disk, Machine};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const QEMU: &str = "qemu-system-x86_64";
-pub const QEMU_IMG: &str = "qemu-img";
+/// QEMU and qemu-img, from the system's own folders only (never the PATH: a folder of the person's first in the PATH
+/// would run another program as the machine, with the guard and the checks around it).
+pub const TRUSTED_DIRS: &[&str] = &["/usr/bin", "/usr/libexec/kalango", "/usr/local/bin"];
+
+/// A program in the trusted folders that is root's and only root may change (nor its folder).
+pub fn trusted(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let safe = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
+    TRUSTED_DIRS.iter().map(|d| Path::new(d).join(name)).find(|p| p.is_file() && safe(p) && p.parent().is_some_and(safe))
+}
+
+/// The QEMU that runs the machines (where it would be when it is missing, for the error).
+pub fn qemu_bin() -> PathBuf {
+    trusted("qemu-system-x86_64").unwrap_or_else(|| PathBuf::from("/usr/bin/qemu-system-x86_64"))
+}
+
+pub fn qemu_img_bin() -> PathBuf {
+    trusted("qemu-img").unwrap_or_else(|| PathBuf::from("/usr/bin/qemu-img"))
+}
 
 #[derive(Clone, Debug)]
 pub struct Library {
@@ -44,7 +61,28 @@ impl Library {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join(format!("kalango-{}", unsafe { libc::getuid() })));
-        base.join("kalango-virtualdesk").join(format!("{:08x}", hash(&self.root.to_string_lossy()))).join(id)
+        self.run_dir_in(&base, id)
+    }
+
+    /// `run_dir` under `base`. A socket path has to fit in 108 bytes: when `base` and the id make it longer, the
+    /// machine's folder is named by a hash of its id instead (still one folder per machine).
+    pub fn run_dir_in(&self, base: &Path, id: &str) -> PathBuf {
+        let lib = base.join("kalango-virtualdesk").join(format!("{:08x}", hash(&self.root.to_string_lossy())));
+        let fits = |p: &Path| p.join("qmp.sock").as_os_str().len() < 100;
+        let full = lib.join(id);
+        if fits(&full) {
+            return full;
+        }
+        let short = lib.join(format!("{:08x}", hash(id)));
+        if fits(&short) {
+            return short;
+        }
+        // a runtime folder too deep for any socket: a folder of this user's in /tmp (`start` makes it 0700 and checks
+        // it is this user's before using it)
+        std::env::temp_dir()
+            .join(format!("kvd-{}", unsafe { libc::getuid() }))
+            .join(format!("{:08x}", hash(&self.root.to_string_lossy())))
+            .join(format!("{:08x}", hash(id)))
     }
 
     /// Every machine, newest use first.
@@ -164,7 +202,7 @@ impl Library {
         let dir = self.dir(&m.id);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let to = dir.join("disk.qcow2");
-        let out = Command::new(QEMU_IMG).args(["convert", "-p", "-O", "qcow2"]).arg(image).arg(&to).output().map_err(|e| qemu_img_missing(&e))?;
+        let out = Command::new(qemu_img_bin()).args(["convert", "-p", "-O", "qcow2"]).arg(image).arg(&to).output().map_err(|e| qemu_img_missing(&e))?;
         if !out.status.success() {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(trf("Could not read the disk image: {e}", &[("e", String::from_utf8_lossy(&out.stderr).trim().to_string())]));
@@ -234,7 +272,7 @@ fn qemu_img_missing(e: &std::io::Error) -> String {
 
 /// An empty qcow2 disk of `size_gb` (it takes almost nothing until the machine writes).
 pub fn create_disk(path: &Path, size_gb: u64) -> Result<(), String> {
-    let out = Command::new(QEMU_IMG)
+    let out = Command::new(qemu_img_bin())
         .args(["create", "-q", "-f", "qcow2", "-o", "lazy_refcounts=on"])
         .arg(path)
         .arg(format!("{size_gb}G"))
@@ -249,7 +287,7 @@ pub fn create_disk(path: &Path, size_gb: u64) -> Result<(), String> {
 
 /// Grows a disk (the guest then extends its partition).
 pub fn resize_disk(path: &Path, size_gb: u64) -> Result<(), String> {
-    let out = Command::new(QEMU_IMG).arg("resize").arg(path).arg(format!("{size_gb}G")).output().map_err(|e| qemu_img_missing(&e))?;
+    let out = Command::new(qemu_img_bin()).arg("resize").arg(path).arg(format!("{size_gb}G")).output().map_err(|e| qemu_img_missing(&e))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -265,7 +303,7 @@ pub struct DiskInfo {
 }
 
 pub fn disk_info(path: &Path) -> Result<DiskInfo, String> {
-    let out = Command::new(QEMU_IMG).args(["info", "--output=json", "-U"]).arg(path).output().map_err(|e| qemu_img_missing(&e))?;
+    let out = Command::new(qemu_img_bin()).args(["info", "--output=json", "-U"]).arg(path).output().map_err(|e| qemu_img_missing(&e))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -325,11 +363,11 @@ impl Host {
             .unwrap_or(0);
         let kvm_device = Path::new("/dev/kvm").exists();
         let kvm = kvm_device && std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok();
-        let qemu = Command::new(QEMU).arg("--version").output().ok().filter(|o| o.status.success()).map(|o| {
+        let qemu = Command::new(qemu_bin()).arg("--version").output().ok().filter(|o| o.status.success()).map(|o| {
             let s = String::from_utf8_lossy(&o.stdout);
             s.split_whitespace().nth(3).unwrap_or("").to_string()
         });
-        let qemu_img = Command::new(QEMU_IMG).arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+        let qemu_img = Command::new(qemu_img_bin()).arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
         let first = |c: &[&str]| c.iter().map(PathBuf::from).find(|p| p.exists());
         let swtpm = Command::new("swtpm").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
         let free_bytes = free_space(&library.root);
@@ -421,5 +459,11 @@ mod tests {
         let b = Library { root: "/b".into() }.run_dir("maquina-com-um-nome-bem-comprido-mesmo");
         assert_ne!(a, b);
         assert!(a.join("qmp.sock").as_os_str().len() < 108);
+        // a long runtime folder (a test's, a deep home): still short enough, and still one folder per machine
+        let long = PathBuf::from(format!("/tmp/{}", "pasta-de-execucao-bem-comprida/".repeat(2)));
+        let l = Library { root: "/a".into() };
+        let (x, y) = (l.run_dir_in(&long, "maquina-com-um-nome-bem-comprido-mesmo"), l.run_dir_in(&long, "outra-maquina-com-nome-comprido"));
+        assert!(x.join("qmp.sock").as_os_str().len() < 108, "{}", x.display());
+        assert_ne!(x, y);
     }
 }

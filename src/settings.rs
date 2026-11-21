@@ -36,6 +36,8 @@ pub enum Setting {
     },
     Sound(bool),
     Microphone(bool),
+    /// a template for sandboxes (agents may copy it)
+    Template(bool),
     GrowDisk {
         index: usize,
         gb: u64,
@@ -59,6 +61,7 @@ pub fn live(s: &Setting) -> bool {
         s,
         Setting::Name(_)
             | Setting::Os(_)
+            | Setting::Template(_)
             | Setting::FullscreenOnStart(_)
             | Setting::Cdrom(_)
             | Setting::Clipboard(_)
@@ -82,6 +85,7 @@ pub fn apply(lib: &Library, host: &Host, id: &str, s: Setting) -> Result<Effect,
             return Err(tr("This computer has no Secure Boot firmware (package ovmf).").into())
         }
         Setting::Firmware(Firmware::Uefi) if host.ovmf_code.is_none() => return Err(tr("UEFI firmware (package ovmf) is not installed.").into()),
+        Setting::Template(true) if m.sandbox_of.is_some() => return Err(tr("A sandbox copy cannot be a template.").into()),
         // a sandbox copy runs code an agent chose: no device or GPU of this computer goes into it
         Setting::Usb { on: true, .. } | Setting::Gpu(GpuMode::Dedicated | GpuMode::Partitioned | GpuMode::Shared3d, _) if m.sandbox_of.is_some() => {
             return Err(tr("A sandbox copy does not take devices or the GPU of this computer.").into())
@@ -156,6 +160,7 @@ pub fn apply(lib: &Library, host: &Host, id: &str, s: Setting) -> Result<Effect,
         }
         Setting::Sound(b) => m.sound = b,
         Setting::Microphone(b) => m.microphone = b,
+        Setting::Template(b) => m.template = b,
         Setting::Gpu(mode, dev) => {
             m.gpu = mode;
             m.gpu_device = if matches!(mode, GpuMode::Dedicated | GpuMode::Partitioned) { dev } else { None };

@@ -276,6 +276,10 @@ fn widens_network(name: &str, args: &Value) -> Option<String> {
     let word = args["rede"].as_str().filter(|w| !w.is_empty());
     match name {
         "vm.clonar" => {
+            // copying a machine the person did not mark as a template (one of theirs, with their things inside)
+            if !machine(&Library::open_default(), args).is_ok_and(|m| m.template) {
+                return Some(tr("copying a machine that is not marked as a template for sandboxes asks every time").to_string());
+            }
             let mode = word.map(NetworkMode::from_word).unwrap_or(Some(NetworkMode::InternetOnly));
             mode.is_none_or(|n| n.openness() > NetworkMode::InternetOnly.openness())
                 .then(|| tr("a sandbox copy that reaches your home network and this computer asks every time").to_string())
@@ -397,7 +401,7 @@ fn describe(lib: &Library, m: &Machine) -> Value {
     json!({
         "id": m.id, "nome": m.name, "sistema": m.os, "estado": state_word(lib, m),
         "cpus": m.cpus, "memoria_mb": m.memory_mb, "disco_gb": m.disks.first().map(|d| d.size_gb),
-        "rede": m.network.word(),
+        "rede": m.network.word(), "copia_de": m.sandbox_of, "modelo": m.template,
         "area_de_transferencia": m.clipboard, "som": m.sound, "microfone": m.microphone, "aninhada": m.nested,
         "cd": m.cdrom, "pastas": m.shared.iter().map(|f| json!({"caminho": f.path, "etiqueta": f.tag, "somente_leitura": f.read_only})).collect::<Vec<_>>(),
         "snapshots": m.snapshots.iter().map(|s| json!({"tag": s.tag, "nome": s.name, "com_memoria": s.with_memory, "criado": s.created})).collect::<Vec<_>>(),
@@ -614,6 +618,11 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
     if network == NetworkMode::InternetOnly && host.netguard.is_none() {
         return Err(tr("The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.").into());
     }
+    // a copy never takes the id or the name of another machine: a tool that names it would then mean that one
+    let all = lib.list();
+    if all.iter().any(|x| x.id.eq_ignore_ascii_case(&name) || x.name.eq_ignore_ascii_case(&name) || x.id == crate::model::slug(&name)) {
+        return Err(trf("there is already a machine called “{n}”", &[("n", name.clone())]));
+    }
     let mut m = lib.clone_machine(&src, &name)?;
     let memory_ok = make_sandbox(&mut m, &src.id, network);
     lib.save(&m)?;
@@ -702,7 +711,7 @@ fn snapshot(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
                 .cloned()
                 .ok_or_else(|| trf("there is no snapshot “{s}”", &[("s", key.to_string())]))?;
             // where it is now is kept first, so going back can be undone
-            let before = take(lib, &m, &tr("Before going back (automatic)"))?;
+            let before = take(lib, &m, tr("Before going back (automatic)"))?;
             let m = lib.load(&m.id)?;
             qemu::snapshot_load(lib, &m, host, &snap.tag, snap.with_memory).map_err(qemu::explain_snapshot)?;
             let mut mm = lib.load(&m.id)?;
@@ -986,6 +995,20 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
                 }
             }
         }
+        // the machine a call means (by id first, then by name): for kalangod, which must check the same one
+        [f, a] if f == "--maquina" => {
+            let lib = Library::open_default();
+            match serde_json::from_str::<Value>(a).map_err(|e| e.to_string()).and_then(|a| machine(&lib, &a)) {
+                Ok(m) => {
+                    print(describe(&lib, &m));
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    print(json!({ "erro": e }));
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
         [name, a] => {
             let lib = Library::open_default();
             match serde_json::from_str::<Value>(a).map_err(|e| e.to_string()).and_then(|a| run(&lib, name, &a)) {
@@ -1000,7 +1023,7 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
             }
         }
         _ => {
-            eprintln!("uso: kalango-virtualdesk ferramenta --listar | --aprovacao NOME JSON | NOME JSON");
+            eprintln!("uso: kalango-virtualdesk ferramenta --listar | --aprovacao NOME JSON | --maquina JSON | NOME JSON");
             std::process::ExitCode::from(2)
         }
     }
@@ -1142,7 +1165,13 @@ mod tests {
         // a copy with the home network asks every time, even after this program's first copy was approved
         std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/kalangod-agent");
         set_ask("clonar", Ask::FirstTime).unwrap();
+        let mut tpl = Machine::new("modelo", "modelo");
+        tpl.template = true;
+        lib.save(&tpl).unwrap();
         remember("clonar");
+        // one of the person's machines that is not a template: every time, even after the first copy
+        assert!(needs_approval("vm.clonar", &json!({"id": "minha"})).unwrap().0, "not a template");
+        assert!(needs_approval("vm.clonar", &json!({"id": "nao-existe"})).unwrap().0, "unknown");
         assert!(!needs_approval("vm.clonar", &json!({"id": "modelo"})).unwrap().0, "internet only: the first time was enough");
         assert!(!needs_approval("vm.clonar", &json!({"id": "modelo", "rede": "nenhuma"})).unwrap().0);
         for w in ["nat", "casa", "wifi"] {

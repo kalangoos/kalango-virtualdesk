@@ -325,6 +325,26 @@ fn general(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine) {
     info.set_selectable(true);
     g.append(&info);
     p.content.append(&g);
+    // a template for the agents' sandboxes (frame 36): copying it asks only the first time, any other machine every
+    // time. A copy is never a template.
+    if m.sandbox_of.is_none() {
+        let s = group(tr("Agents' sandbox"));
+        let sw = switch(m.template);
+        let (u, pp) = (ui.clone(), p.clone());
+        sw.connect_active_notify(move |s| {
+            let on = s.is_active();
+            set(&u, &pp, Setting::Template(on));
+        });
+        let r = setting_row(
+            tr("Template for sandboxes"),
+            tr("Agents may make disposable copies of this machine, asking only the first time. Copying a machine that is not a template asks every time."),
+            Some("shield"),
+            Some(sw.upcast_ref()),
+        );
+        mark(&r, "agora", "");
+        group_add(&s, &r);
+        p.content.append(&s);
+    }
     let d = group(tr("Delete"));
     let r = setting_row(
         tr("Delete this machine"),
@@ -686,7 +706,8 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
         let _ = &id;
         set(&u, &pp, Setting::Clipboard(on));
     });
-    let r = setting_row(tr("Copy and paste between this computer and the machine"), tr("Text both ways"), None, Some(cs.upcast_ref()));
+    let clip_sub = if m.sandbox_of.is_some() { tr("Off in the copy; turning it on asks your approval when an agent asks") } else { tr("Text both ways") };
+    let r = setting_row(tr("Copy and paste between this computer and the machine"), clip_sub, None, Some(cs.upcast_ref()));
     mark(&r, "agora", "");
     group_add(&g, &r);
     let agent_state = if !running {
@@ -703,8 +724,21 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     row2.set_homogeneous(true);
     // USB
     let g = group(tr("USB"));
-    let devs: Vec<_> = crate::qemu::host_usb().into_iter().filter(|u| !u.hub && u.vendor != "1d6b").collect();
-    if devs.is_empty() {
+    // a sandbox copy takes no device of this computer (the settings refuse it): it says so instead of the list
+    let devs: Vec<_> = if m.sandbox_of.is_some() {
+        let r = hbox(10, "");
+        r.append(&icons::icon("shield", "teal", 24));
+        let v = vbox(2, "");
+        v.append(&line(tr("A sandbox copy takes no device of this computer."), "ka-texto"));
+        v.append(&para(tr("No pen drive, camera or microphone: what it runs was chosen by an agent."), "ka-fraco2"));
+        r.append(&v);
+        g.append(&r);
+        vec![]
+    } else {
+        crate::qemu::host_usb().into_iter().filter(|u| !u.hub && u.vendor != "1d6b").collect()
+    };
+    let devs_empty_ok = m.sandbox_of.is_some();
+    if devs.is_empty() && !devs_empty_ok {
         g.append(&label(tr("No USB device plugged in."), "ka-fraco"));
     }
     let mut any_denied = false;

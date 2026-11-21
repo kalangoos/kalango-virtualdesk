@@ -58,16 +58,35 @@ for name in ("Pasta · ~/Downloads", "Pasta · ~/Projetos/site"):
 note = text(folders, 16, 46, "Nenhuma. Uma cópia de sandbox não leva pastas suas; compartilhar uma pede a sua aprovação.", 13, 400, "text2", name="sem pastas")
 for t in by_text(nodes, "+ Adicionar pasta"):
     cmd("node.set", {"ids": [t], "y": 76})
-for t in by_text(nodes, "PARA MONTAR NO LINUX DA MÁQUINA"):
-    cmd("node.set", {"ids": [t], "y": 108})
-for t in by_name(nodes, "comando"):
-    cmd("node.set", {"ids": [t], "y": 128})
-cmd("node.set", {"ids": [folders], "height": 200})
+# no folder shared: nothing to mount (the app shows no mount command then)
+cmd("edit.delete", {"ids": by_text(nodes, "PARA MONTAR NO LINUX DA MÁQUINA") + by_name(nodes, "comando")})
+cmd("node.set", {"ids": [folders], "height": 110})
 # the groups below come up by what the folders group lost
 for name in ("Grupo · Área de transferência", "Grupo · USB", "Grupo · Rede"):
     for g in by_name(nodes, name):
         n = children(g, 0)
-        cmd("node.set", {"ids": [g], "y": n["y"] - 86})
+        cmd("node.set", {"ids": [g], "y": n["y"] - 176})
+
+# the clipboard of a copy starts off (vm.clonar turns it off; turning it on asks the person when an agent asks)
+clip = by_name(nodes, "Grupo · Área de transferência")[0]
+for n in tree(clip):
+    if n.get("type") == "INSTANCE" and n.get("name") == "Switch":
+        b = n["absoluteBounds"]
+        cb = children(clip, 0)["absoluteBounds"]
+        cmd("edit.delete", {"ids": [n["id"]]})
+        inst("switch_off", clip, b["x"] - cb["x"], b["y"] - cb["y"], name="Switch")
+for t in by_text(tree(clip), "Texto nos dois sentidos"):
+    cmd("node.set", {"ids": [t], "characters": "Desligada na cópia; ligar pede a sua aprovação quando é um agente que pede"})
+
+# USB: a copy takes no device of this computer (the app shows this instead of the list)
+usb = by_name(nodes, "Grupo · USB")[0]
+for n in children(usb, 1).get("children", []):
+    if n.get("characters") != "USB":
+        cmd("edit.delete", {"ids": [n["id"]]})
+icon(usb, "shield", 12, 40, "teal")
+text(usb, 44, 42, "Uma cópia de sandbox não recebe dispositivos deste computador.", 13, 400, "text2", name="sem usb")
+text(usb, 44, 61, "Nem pendrives, nem câmera, nem microfone: o que ela roda foi escolhido por um agente.", 11, 400, "dim", name="sem usb · por quê")
+cmd("node.set", {"ids": [usb], "height": 302})
 # the side list: Rede is the section shown
 for item in by_name(nodes, "Item lateral"):
     kids = children(item, 1).get("children", [])
@@ -101,7 +120,7 @@ for t in by_text(group_nodes, "+ Redirecionar porta"):
 # "Isolar da rede" is now the "Sem rede" mode: the row goes
 for n in group_nodes:
     if n.get("characters") == "Isolar da rede" or (n.get("type") == "INSTANCE" and n.get("name") == "Switch") or (
-        n.get("name") == "chip · ao religar" and n["absoluteBounds"]["y"] - Y > 800
+        n.get("name") == "chip · ao religar" and n["absoluteBounds"]["y"] - children(net, 0)["absoluteBounds"]["y"] > 200
     ):
         cmd("edit.delete", {"ids": [n["id"]]})
 frame(net, 16, 214, 514, 1, "linha", fill="divider")

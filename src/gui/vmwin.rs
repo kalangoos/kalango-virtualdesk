@@ -937,7 +937,7 @@ fn machine_from_snapshot(ui: &Rc<Ui>, id: &str, tag: &str) {
         move || {
             let mut c = lib.clone_machine(&m, &name)?;
             for d in &c.disks {
-                let out = std::process::Command::new(crate::library::QEMU_IMG)
+                let out = std::process::Command::new(crate::library::qemu_img_bin())
                     .args(["snapshot", "-a", &tag])
                     .arg(lib.disk_path(&c, d))
                     .output()

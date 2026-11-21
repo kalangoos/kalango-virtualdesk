@@ -2,7 +2,9 @@
  "A disk of this machine cannot hold snapshots (only qcow2 disks can).": "Um disco desta máquina não guarda snapshots (só discos qcow2 guardam).",
  "A file of the machine is missing.": "Falta um arquivo da máquina.",
  "A forwarded port is already in use on this computer.": "Uma porta redirecionada já está em uso neste computador.",
+ "A sandbox copy cannot be a template.": "Uma cópia de sandbox não pode ser modelo.",
  "A shared folder is mounted in the machine: unmount it there (or turn the machine off) to keep its memory.": "Uma pasta compartilhada está montada na máquina: desmonte-a lá (ou desligue a máquina) para guardar a memória.",
+ "Agents may not use the network “{rede}” (Settings › Network), and this machine would go out through it.": "Os agentes não podem usar a rede “{rede}” (Configurações › Rede), e esta máquina sairia por ela.",
  "Cinnamon": "Cinnamon",
  "Could not copy the disk: {e}": "Não deu para copiar o disco: {e}",
  "Could not create the disk: {e}": "Não deu para criar o disco: {e}",
@@ -30,6 +32,7 @@
  "The machine has no disk and no installation image.": "A máquina não tem disco nem imagem de instalação.",
  "The machine has no disk to keep the snapshot in.": "A máquina não tem disco para guardar o snapshot.",
  "The machine has no network.": "A máquina está sem rede.",
+ "The machine was turned off: its QEMU is not the system's or runs code from outside the system's folders ({f}).": "A máquina foi desligada: o QEMU dela não é o do sistema ou roda código de fora das pastas do sistema ({f}).",
  "The machine was turned off: its “internet only” network could not be enforced (the guard did not load into QEMU).": "A máquina foi desligada: a rede “só internet” não pôde ser garantida (a proteção não carregou no QEMU).",
  "The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.": "A rede da máquina é “só internet”, mas falta a parte do Kalango VirtualDesk que a mantém fora da rede de casa (libkalango_netguard.so). Reinstale o VirtualDesk ou escolha outra rede nos ajustes da máquina.",
  "The saved state could not be resumed ({e}); the machine started fresh.": "O estado salvo não pôde ser retomado ({e}); a máquina ligou do zero.",
@@ -46,5 +49,7 @@
  "curl did not run: {e}": "O curl não rodou: {e}",
  "qemu-img did not run ({e}). Install the qemu-utils package.": "O qemu-img não rodou ({e}). Instale o pacote qemu-utils.",
  "rede: nat, internet or nenhuma": "rede: nat, internet ou nenhuma",
- "{d}: no permission to share it (see USB in the settings).": "{d}: sem permissão para compartilhar (veja USB nos ajustes)."
+ "there is already a machine called “{n}”": "já existe uma máquina chamada “{n}”",
+ "{d}: no permission to share it (see USB in the settings).": "{d}: sem permissão para compartilhar (veja USB nos ajustes).",
+ "{p} is not this user's own folder.": "{p} não é uma pasta só deste usuário."
 }

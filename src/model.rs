@@ -201,6 +201,10 @@ pub struct Machine {
     /// and the agents platform deletes it when the run ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_of: Option<String>,
+    /// The person marked it as a template for sandboxes (Settings › General): agents may copy it (asked the first
+    /// time); copying any other machine asks every time.
+    #[serde(default)]
+    pub template: bool,
     #[serde(default)]
     pub apps: Vec<GuestApp>,
     #[serde(default)]
@@ -243,6 +247,7 @@ impl Machine {
             current_snapshot: None,
             saved_state: false,
             sandbox_of: None,
+            template: false,
             apps: vec![],
             created: now(),
             last_run: None,

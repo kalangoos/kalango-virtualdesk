@@ -3,13 +3,36 @@
 //! shut down, reset, turn off, USB and CD/DVD while running, snapshots, saved state.
 
 use crate::i18n::{tr, trf};
-use crate::library::{Host, Library, QEMU, QEMU_IMG};
+use crate::library::{qemu_bin, qemu_img_bin, Host, Library};
 use crate::model::{Firmware, Machine, NetworkMode};
 use crate::qmp::Qmp;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+/// Why an agent may not start this machine now (None: it may): the caller is an agent (kalangod sets
+/// `KALANGO_CHAMADOR`) and the network this computer is on is one the person keeps the agents off (kalangod passes
+/// its name in `KALANGO_REDE_SEM_AGENTES`) — unless the machine has no network.
+pub fn agent_blocked(m: &Machine, caller: &str, blocked: &str) -> Option<String> {
+    (!caller.is_empty() && !blocked.is_empty() && m.network != NetworkMode::None)
+        .then(|| trf("Agents may not use the network “{rede}” (Settings › Network), and this machine would go out through it.", &[("rede", blocked.to_string())]))
+}
+
+/// The first file of code mapped in a process (`/proc/PID/maps`) that is not in the system's folders nor one of
+/// `extra` (the guard): None when there is none.
+pub fn foreign_code(maps: &str, extra: &[PathBuf]) -> Option<String> {
+    const SYSTEM: &[&str] = &["/usr/lib/", "/usr/lib64/", "/usr/libexec/", "/usr/bin/", "/usr/local/bin/", "/lib/", "/lib64/", "/usr/share/qemu/"];
+    maps.lines().find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 6 || !f[1].contains('x') || !f[5].starts_with('/') {
+            return None;
+        }
+        let path = f[5..].join(" ");
+        let ok = SYSTEM.iter().any(|d| path.starts_with(d)) || extra.iter().any(|e| Path::new(&path) == e);
+        (!ok).then_some(path)
+    })
+}
 
 /// Why an "internet only" machine does not start without its guard.
 fn no_guard() -> String {
@@ -284,10 +307,25 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     if m.network == NetworkMode::InternetOnly && host.netguard.is_none() {
         return Err(no_guard());
     }
+    // the one place every start goes through (turning on, continuing a saved state, a snapshot with memory, a command
+    // that starts it): an agent never starts a machine with network on a network the person keeps the agents off
+    if let Some(why) = agent_blocked(m, &std::env::var("KALANGO_CHAMADOR").unwrap_or_default(), &std::env::var("KALANGO_REDE_SEM_AGENTES").unwrap_or_default()) {
+        return Err(why);
+    }
     let paths = run_paths(lib, &m.id);
     std::fs::create_dir_all(&paths.dir).map_err(|e| e.to_string())?;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let _ = std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o700));
+    // the folder in /tmp used when the runtime folder is too deep: this user's own, closed to others (someone else
+    // could have made it first)
+    let tmp_own = std::env::temp_dir().join(format!("kvd-{}", unsafe { libc::getuid() }));
+    if paths.dir.starts_with(&tmp_own) {
+        let _ = std::fs::set_permissions(&tmp_own, std::fs::Permissions::from_mode(0o700));
+        let ok = std::fs::metadata(&tmp_own).is_ok_and(|md| md.uid() == unsafe { libc::getuid() } && md.mode() & 0o077 == 0);
+        if !ok {
+            return Err(trf("{p} is not this user's own folder.", &[("p", tmp_own.display().to_string())]));
+        }
+    }
     for s in [&paths.qmp, &paths.vnc, &paths.qga, &paths.pid] {
         let _ = std::fs::remove_file(s);
     }
@@ -342,8 +380,16 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
     }
     let args = command_line(m, lib, host, &paths, opts, &usb, host_audio());
-    let mut cmd = Command::new(QEMU);
+    let qemu_path = qemu_bin();
+    let mut cmd = Command::new(&qemu_path);
     cmd.args(&args);
+    // nothing of this program's environment decides what code QEMU loads: no LD_* variable goes along (the guard's
+    // LD_PRELOAD is set below, by us)
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("LD_") || k == "GCONV_PATH" || k == "GIO_EXTRA_MODULES" {
+            cmd.env_remove(&k);
+        }
+    }
     // "internet only": the guard (built into this program) is written into the machine's runtime folder, checked byte
     // for byte, and goes into QEMU — or the machine does not start (never a silently open network)
     let guard = match m.network {
@@ -356,10 +402,7 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
             }
             Some((file, ino, bytes))
         }
-        _ => {
-            cmd.env_remove("LD_PRELOAD");
-            None
-        }
+        _ => None,
     };
     let out = cmd.output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
     // what the machine started with: settings changed later apply at the next start (see settings::pending)
@@ -375,11 +418,26 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    if let Some((file, ino, bytes)) = guard {
-        let loaded = running_pid(lib, &m.id).is_some_and(|pid| crate::guard::loaded(pid, &file, ino, bytes));
+    let pid = running_pid(lib, &m.id);
+    if let Some((file, ino, bytes)) = &guard {
+        let loaded = pid.is_some_and(|pid| crate::guard::loaded(pid, file, *ino, bytes));
         if !loaded {
             let _ = kill(lib, &m.id);
             return Err(tr("The machine was turned off: its “internet only” network could not be enforced (the guard did not load into QEMU).").into());
+        }
+    }
+    // the process is the QEMU we started, and runs only the system's code (and the guard): no other library slipped in
+    if let Some(pid) = pid {
+        let exe_ok = std::fs::read_link(format!("/proc/{pid}/exe")).ok().zip(std::fs::canonicalize(&qemu_path).ok()).is_some_and(|(a, b)| a == b);
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        let extra: Vec<PathBuf> = guard.iter().map(|g| g.0.clone()).collect();
+        let foreign = foreign_code(&maps, &extra);
+        if !exe_ok || foreign.is_some() {
+            let _ = kill(lib, &m.id);
+            return Err(trf(
+                "The machine was turned off: its QEMU is not the system's or runs code from outside the system's folders ({f}).",
+                &[("f", foreign.unwrap_or_else(|| "exe".into()))],
+            ));
         }
     }
     enforce_network(lib, m);
@@ -716,12 +774,12 @@ pub fn snapshot_delete(lib: &Library, m: &Machine, tag: &str) -> Result<(), Stri
 
 /// The snapshot tags inside a disk file (to reconcile machine.json with the disk).
 pub fn disk_snapshots(path: &Path) -> Vec<String> {
-    let Ok(out) = Command::new(QEMU_IMG).args(["snapshot", "-U", "-l"]).arg(path).output() else { return vec![] };
+    let Ok(out) = Command::new(qemu_img_bin()).args(["snapshot", "-U", "-l"]).arg(path).output() else { return vec![] };
     String::from_utf8_lossy(&out.stdout).lines().skip(2).filter_map(|l| l.split_whitespace().nth(1).map(String::from)).collect()
 }
 
 fn img_snapshot(disk: &Path, op: &str, tag: &str) -> Result<(), String> {
-    let out = Command::new(QEMU_IMG).args(["snapshot", op, tag]).arg(disk).output().map_err(|e| e.to_string())?;
+    let out = Command::new(qemu_img_bin()).args(["snapshot", op, tag]).arg(disk).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -887,6 +945,58 @@ mod tests {
             }
         }
         assert!(lines.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn an_agent_does_not_start_a_machine_with_network_on_a_network_kept_off_the_agents() {
+        let mut m = Machine::new("c", "C");
+        m.network = NetworkMode::InternetOnly;
+        assert!(agent_blocked(&m, "/usr/bin/kalango-agente", "Celular de Ana").unwrap().contains("Celular de Ana"));
+        assert!(agent_blocked(&m, "", "Celular de Ana").is_none(), "the person (no caller) decides for themselves");
+        assert!(agent_blocked(&m, "/usr/bin/kalango-agente", "").is_none(), "not on a blocked network");
+        m.network = NetworkMode::Nat;
+        assert!(agent_blocked(&m, "/usr/bin/kalango-agente", "Celular de Ana").is_some());
+        m.network = NetworkMode::None;
+        assert!(agent_blocked(&m, "/usr/bin/kalango-agente", "Celular de Ana").is_none(), "no network: fine");
+        // and it is checked in start, before anything runs
+        let d = std::env::temp_dir().join(format!("kvd-bloq-{}", std::process::id()));
+        let lib = Library::at(&d);
+        m.network = NetworkMode::InternetOnly;
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "qemu::tests::start_refuses_for_an_agent_on_a_blocked_network_child", "--nocapture"])
+            .env("KVD_FILHO", d.display().to_string())
+            .env("KALANGO_CHAMADOR", "/usr/bin/kalango-agente")
+            .env("KALANGO_REDE_SEM_AGENTES", "Celular de Ana")
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stdout));
+        let _ = lib;
+    }
+
+    /// Run by the test above in a child process (its own environment).
+    #[test]
+    fn start_refuses_for_an_agent_on_a_blocked_network_child() {
+        let Some(d) = std::env::var_os("KVD_FILHO") else { return };
+        let lib = Library::at(PathBuf::from(d));
+        let mut m = Machine::new("c", "C");
+        m.network = NetworkMode::InternetOnly;
+        let e = start(&lib, &m, &host(), StartOptions::default()).unwrap_err();
+        assert!(e.contains("Celular de Ana"), "{e}");
+        assert!(!run_paths(&lib, "c").pid.exists());
+    }
+
+    #[test]
+    fn code_from_outside_the_system_is_found() {
+        let maps = "55d0-55d1 r-xp 0 103:07 1 /usr/bin/qemu-system-x86_64\n\
+                    7f00-7f01 r-xp 0 103:07 2 /usr/lib/x86_64-linux-gnu/libc.so.6\n\
+                    7f02-7f03 r--p 0 103:07 3 /home/ana/dados.bin\n\
+                    7f04-7f05 r-xp 0 0:5 4 /run/user/1000/kalango-virtualdesk/x/c/netguard.so\n\
+                    7f06-7f07 r-xp 0 0:0 0 [vdso]\n";
+        let guard = PathBuf::from("/run/user/1000/kalango-virtualdesk/x/c/netguard.so");
+        assert_eq!(foreign_code(maps, std::slice::from_ref(&guard)), None, "the system's code, data files and the guard");
+        assert_eq!(foreign_code(maps, &[]), Some(guard.display().to_string()), "the guard is only allowed where we put it");
+        let evil = format!("{maps}7f08-7f09 r-xp 0 103:07 5 /home/ana/.local/lib/libmal.so\n");
+        assert_eq!(foreign_code(&evil, &[guard]), Some("/home/ana/.local/lib/libmal.so".into()));
     }
 
     #[test]

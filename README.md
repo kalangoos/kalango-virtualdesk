@@ -33,7 +33,14 @@ cargo test --release       # testes automáticos
   público do roteador quando ele responde NAT-PMP. Ajustes em `~/.config/kalango/virtualdesk/rede.json`:
   `{"prefixo_ipv6": 48, "vpn": ["wg", "tun"], "bloquear": ["203.0.113.0/24"]}`. O que ela não vê: o endereço público
   de um roteador sem NAT-PMP (escreva-o em `bloquear`), redes atrás de outro roteador da casa que não estejam em
-  nenhuma interface nem rota daqui, e serviços que a pessoa expõe na internet de propósito.
+  nenhuma interface nem rota daqui, e serviços que a pessoa expõe na internet de propósito. O DNS para um servidor
+  de nomes da rede de casa passa só como pergunta DNS (um datagrama com cara de pergunta); o nome perguntado ainda
+  pode carregar dados até esse servidor.
+- Um agente (chamado pelo kalangod) nunca liga uma máquina com rede numa rede que a pessoa deixou sem agentes: o
+  `qemu::start`, por onde passa todo início, recusa; e o kalangod desliga as cópias de sandbox com rede que estiverem
+  ligadas quando o computador entra numa rede assim. Só uma máquina marcada como "Modelo para sandboxes" (Ajustes ›
+  Geral) pode ser copiada por um agente pedindo só na primeira vez. O QEMU vem só das pastas do sistema
+  (`/usr/bin`…), e uma máquina cujo QEMU carrega código de fora das pastas do sistema é desligada.
 - Máquinas: `$XDG_DATA_HOME/kalango/virtualdesk/maquinas/<máquina>/` (`machine.json`, `disk.qcow2`, variáveis
   UEFI, imagens dos snapshots). Imagens baixadas: `…/virtualdesk/imagens/`.
 - Sockets de cada máquina ligada: `$XDG_RUNTIME_DIR/kalango-virtualdesk/`.

@@ -107,11 +107,55 @@ fn canonical(ip: IpAddr) -> IpAddr {
 }
 
 /// Whether the machine's network may reach `ip:port`.
+/// Whether a connection (`connect`: TCP, or a UDP socket tied to one address) may reach `ip:port`. A name server of
+/// this computer's (`resolv.conf`) is reachable this way only when it is this computer's own (127.0.0.53, the system's
+/// resolver): a name server on the home network (the router) only gets DNS questions, one datagram at a time
+/// (`allowed_datagram`), never a stream of whatever.
 pub fn allowed(p: &Policy, ip: IpAddr, port: u16) -> bool {
     let ip = canonical(ip);
-    if port == 53 && p.dns.iter().any(|d| canonical(*d) == ip) {
+    if port == 53 && ip.is_loopback() && p.dns.iter().any(|d| canonical(*d) == ip) {
         return true;
     }
+    reachable(p, ip)
+}
+
+/// Whether a datagram may go to `ip:port`: as `allowed`, and a DNS question to a name server of `resolv.conf`.
+pub fn allowed_datagram(p: &Policy, ip: IpAddr, port: u16, data: &[u8]) -> bool {
+    let ip = canonical(ip);
+    if port == 53 && p.dns.iter().any(|d| canonical(*d) == ip) {
+        return is_dns_query(data);
+    }
+    allowed(p, ip, port)
+}
+
+/// A plain DNS question (RFC 1035): a 12-byte header asking (QR 0, standard query), one question, no answers, at most
+/// one extra record (EDNS), and a name of labels up to 63 bytes ending in the root — not a tunnel of arbitrary bytes
+/// dressed as DNS (a question still carries a name: what remains is noted in the README).
+pub fn is_dns_query(b: &[u8]) -> bool {
+    if b.len() < 17 || b.len() > 512 + 11 {
+        return false;
+    }
+    let flags = u16::from_be_bytes([b[2], b[3]]);
+    let (qd, an, ns, ar) = (u16::from_be_bytes([b[4], b[5]]), u16::from_be_bytes([b[6], b[7]]), u16::from_be_bytes([b[8], b[9]]), u16::from_be_bytes([b[10], b[11]]));
+    if flags & 0x8000 != 0 || (flags >> 11) & 0xf != 0 || qd != 1 || an != 0 || ns != 0 || ar > 1 {
+        return false;
+    }
+    let mut i = 12;
+    loop {
+        let Some(&l) = b.get(i) else { return false };
+        if l == 0 {
+            return b.len() >= i + 5;
+        }
+        if l > 63 {
+            return false;
+        }
+        i += 1 + l as usize;
+    }
+}
+
+/// Whether an address is on the internet (not this computer, its networks, nor the special ranges).
+fn reachable(p: &Policy, ip: IpAddr) -> bool {
+    let ip = canonical(ip);
     if p.host.iter().any(|h| canonical(*h) == ip) {
         return false;
     }
@@ -179,7 +223,7 @@ pub fn vpn_routes_v4(table: &str, vpn_names: &[String]) -> Vec<(IpAddr, u8)> {
             }
             let (dest, mask) = (hex(f[1])?, hex(f[7])?);
             let len = u32::from(mask).count_ones() as u8;
-            (len > 0).then_some((IpAddr::V4(Ipv4Addr::from(dest)), len))
+            (len > 0).then_some((IpAddr::V4(dest), len))
         })
         .collect()
 }
@@ -301,10 +345,14 @@ fn current_policy() -> std::sync::Arc<Policy> {
 /// # Safety
 /// As [`target`].
 #[cfg_attr(test, allow(dead_code))]
-unsafe fn refuse(addr: *const libc::sockaddr, len: libc::socklen_t) -> bool {
+unsafe fn refuse(addr: *const libc::sockaddr, len: libc::socklen_t, data: Option<&[u8]>) -> bool {
     let Some((ip, port)) = target(addr, len) else { return false };
     // a panic must not cross into C: when anything goes wrong, refuse
-    let ok = std::panic::catch_unwind(|| allowed(&current_policy(), ip, port)).unwrap_or(false);
+    let ok = std::panic::catch_unwind(|| match data {
+        Some(d) => allowed_datagram(&current_policy(), ip, port, d),
+        None => allowed(&current_policy(), ip, port),
+    })
+    .unwrap_or(false);
     if !ok {
         if let Some(log) = std::env::var_os("KALANGO_NETGUARD_LOG") {
             use std::io::Write;
@@ -337,6 +385,24 @@ mod exported {
     type SendMsg = unsafe extern "C" fn(c_int, *const msghdr, c_int) -> ssize_t;
     type SendMmsg = unsafe extern "C" fn(c_int, *mut mmsghdr, c_uint, c_int) -> c_int;
 
+    /// The bytes a message carries (its pieces together; enough to read a DNS question).
+    unsafe fn gathered(m: &msghdr) -> Vec<u8> {
+        let mut out = vec![];
+        if m.msg_iov.is_null() {
+            return out;
+        }
+        for i in 0..m.msg_iovlen {
+            let v = &*m.msg_iov.add(i);
+            if !v.iov_base.is_null() {
+                out.extend_from_slice(std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len.min(2048)));
+            }
+            if out.len() > 2048 {
+                break;
+            }
+        }
+        out
+    }
+
     fn missing() -> c_int {
         unsafe { *libc::__errno_location() = libc::ENOSYS };
         -1
@@ -346,7 +412,7 @@ mod exported {
     /// As the C library's `connect`.
     #[no_mangle]
     pub unsafe extern "C" fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
-        if refuse(addr, len) {
+        if refuse(addr, len, None) {
             return -1;
         }
         match real::<Connect>(c"connect") {
@@ -359,7 +425,8 @@ mod exported {
     /// As the C library's `sendto`.
     #[no_mangle]
     pub unsafe extern "C" fn sendto(fd: c_int, buf: *const libc::c_void, n: size_t, flags: c_int, addr: *const sockaddr, len: socklen_t) -> ssize_t {
-        if refuse(addr, len) {
+        let data = if buf.is_null() { &[][..] } else { std::slice::from_raw_parts(buf as *const u8, n) };
+        if refuse(addr, len, Some(data)) {
             return -1;
         }
         match real::<SendTo>(c"sendto") {
@@ -372,7 +439,7 @@ mod exported {
     /// As the C library's `sendmsg`.
     #[no_mangle]
     pub unsafe extern "C" fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
-        if !msg.is_null() && refuse((*msg).msg_name as *const sockaddr, (*msg).msg_namelen) {
+        if !msg.is_null() && refuse((*msg).msg_name as *const sockaddr, (*msg).msg_namelen, Some(&gathered(&*msg))) {
             return -1;
         }
         match real::<SendMsg>(c"sendmsg") {
@@ -390,7 +457,7 @@ mod exported {
                 break;
             }
             let h = &(*v.add(i)).msg_hdr;
-            if refuse(h.msg_name as *const sockaddr, h.msg_namelen) {
+            if refuse(h.msg_name as *const sockaddr, h.msg_namelen, Some(&gathered(h))) {
                 return -1;
             }
         }
@@ -435,13 +502,33 @@ mod tests {
         }
     }
 
+    /// A DNS question for example.com (A, with an EDNS record).
+    fn query() -> Vec<u8> {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1];
+        q.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+        q.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        q
+    }
+
     #[test]
-    fn dns_goes_only_to_the_name_servers_and_only_on_port_53() {
+    fn dns_goes_only_to_the_name_servers_and_only_as_questions() {
+        let d = |ip: &str, data: &[u8]| allowed_datagram(&p(), ip.parse().unwrap(), 53, data);
+        assert!(d("192.168.0.1", &query()), "a question to the router's name server");
+        assert!(d("::ffff:192.168.0.1", &query()));
+        assert!(!d("192.168.0.1", b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), "anything else on port 53 is not DNS");
+        let mut answer = query();
+        answer[2] |= 0x80;
+        assert!(!d("192.168.0.1", &answer), "an answer is not a question");
+        let mut two = query();
+        two[5] = 2;
+        assert!(!d("192.168.0.1", &two), "one question only");
+        assert!(!d("192.168.0.2", &query()), "not a name server of resolv.conf");
+        // a stream (TCP) to the router's port 53 is not allowed; the system's own resolver (loopback) is
+        assert!(!ok("192.168.0.1", 53));
         assert!(ok("127.0.0.53", 53));
-        assert!(ok("192.168.0.1", 53));
-        assert!(ok("::ffff:192.168.0.1", 53));
         assert!(!ok("127.0.0.53", 80));
         assert!(!ok("192.168.0.1", 80));
+        assert!(!allowed_datagram(&p(), "192.168.0.1".parse().unwrap(), 80, &query()), "a question elsewhere is not DNS");
         assert!(!ok("127.0.0.1", 53));
         assert!(!ok("192.168.0.2", 53));
     }
