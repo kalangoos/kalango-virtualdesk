@@ -163,6 +163,65 @@ unsafe fn target(addr: *const libc::sockaddr, len: libc::socklen_t) -> Option<(I
     }
 }
 
+/// Networks reached through a VPN interface (`/proc/net/route`): an interface whose name starts with one of
+/// `vpn_names` (tun, wg…), every route but the default one (a VPN that carries everything is the way to the internet;
+/// the networks it adds are someone's private network — the office, the home server).
+pub fn vpn_routes_v4(table: &str, vpn_names: &[String]) -> Vec<(IpAddr, u8)> {
+    // little-endian words: 0100A8C0 is 192.168.0.1
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok().map(|v| Ipv4Addr::from(v.to_le_bytes()));
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 8 || !vpn_names.iter().any(|v| f[0].starts_with(v.as_str())) {
+                return None;
+            }
+            let (dest, mask) = (hex(f[1])?, hex(f[7])?);
+            let len = u32::from(mask).count_ones() as u8;
+            (len > 0).then_some((IpAddr::V4(Ipv4Addr::from(dest)), len))
+        })
+        .collect()
+}
+
+/// As `vpn_routes_v4`, from `/proc/net/ipv6_route` (destination, length in hex, …, interface last).
+pub fn vpn_routes_v6(table: &str, vpn_names: &[String]) -> Vec<(IpAddr, u8)> {
+    table
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 10 || !vpn_names.iter().any(|v| f[9].starts_with(v.as_str())) {
+                return None;
+            }
+            let dest = u128::from_str_radix(f[0], 16).ok()?;
+            let len = u8::from_str_radix(f[1], 16).ok()?;
+            (len > 0).then_some((IpAddr::V6(Ipv6Addr::from(dest)), len))
+        })
+        .collect()
+}
+
+/// The provider usually delegates a whole prefix (a /56, a /48) and the home has several /64s in it: each global
+/// IPv6 network of this computer counts as that wider one (`len`).
+pub fn widen_v6(nets: &[(IpAddr, u8)], len: u8) -> Vec<(IpAddr, u8)> {
+    nets.iter()
+        .filter(|(ip, l)| matches!(ip, IpAddr::V6(a) if !is_local_v6(*a)) && *l > len && len > 0)
+        .map(|(ip, _)| (*ip, len))
+        .collect()
+}
+
+/// "203.0.113.7, 2001:db8::/48" — addresses and networks to refuse besides the rest (the router's public address,
+/// networks the person names).
+pub fn parse_extra(s: &str) -> Vec<(IpAddr, u8)> {
+    s.split([',', ' ', '\n'])
+        .filter(|x| !x.is_empty())
+        .filter_map(|x| {
+            let (a, l) = x.split_once('/').map(|(a, l)| (a, l.parse().ok())).unwrap_or((x, None));
+            let ip: IpAddr = a.trim().parse().ok()?;
+            Some((ip, l.unwrap_or(if ip.is_ipv4() { 32 } else { 128 })))
+        })
+        .collect()
+}
+
 /// The prefix length a netmask stands for (its leading ones).
 fn mask_len(mask: IpAddr) -> u8 {
     match mask {
@@ -200,7 +259,20 @@ fn host_addrs() -> (Vec<IpAddr>, Vec<(IpAddr, u8)>) {
 #[cfg_attr(test, allow(dead_code))]
 fn read_policy() -> Policy {
     let dns = std::fs::read_to_string("/etc/resolv.conf").map(|t| parse_resolv(&t)).unwrap_or_default();
-    let (host, nets) = host_addrs();
+    let (host, mut nets) = host_addrs();
+    // what VirtualDesk passes on (from its settings and from the router): see `netconf.rs` there
+    let v6_len = std::env::var("KALANGO_NETGUARD_PREFIXO_IPV6").ok().and_then(|v| v.parse().ok()).unwrap_or(56);
+    let vpn: Vec<String> = std::env::var("KALANGO_NETGUARD_VPN")
+        .unwrap_or_else(|_| "tun,wg,tap,tailscale,zt,ppp,nebula".into())
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let wide = widen_v6(&nets, v6_len);
+    nets.extend(wide);
+    nets.extend(vpn_routes_v4(&std::fs::read_to_string("/proc/net/route").unwrap_or_default(), &vpn));
+    nets.extend(vpn_routes_v6(&std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(), &vpn));
+    nets.extend(parse_extra(&std::env::var("KALANGO_NETGUARD_BLOQUEAR").unwrap_or_default()));
     Policy { dns, host, nets }
 }
 
@@ -419,6 +491,40 @@ mod tests {
         assert!(ok("2001:db8:1:3::1"), "the next /64 is the internet");
         assert!(ok("198.51.100.16"), "past the /29");
         assert!(ok("2606:4700:4700::1111"), "a /0 network never refuses everything");
+    }
+
+    #[test]
+    fn vpn_networks_are_refused_but_not_a_vpn_that_carries_everything() {
+        let vpn = vec!["wg".to_string(), "tun".to_string()];
+        let v4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            wlp41s0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+            wg0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n\
+            wg0\t0000080A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+            tun0\t0071338D\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        let r = vpn_routes_v4(v4, &vpn);
+        assert_eq!(r, vec![("10.8.0.0".parse().unwrap(), 16), ("141.51.113.0".parse().unwrap(), 24)]);
+        let v6 = "fd7a115c000000000000000000000000 30 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 tailscale0\n\
+            20010db8000100000000000000000000 30 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 wg0\n\
+            00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000400 00000001 00000000 00000003 wg0\n";
+        assert_eq!(vpn_routes_v6(v6, &vpn), vec![("2001:db8:1::".parse().unwrap(), 48)]);
+        // a public network behind the VPN is refused; the internet beside it is not
+        let p = Policy { dns: vec![], host: vec![], nets: r };
+        assert!(!allowed(&p, "141.51.113.20".parse().unwrap(), 443));
+        assert!(allowed(&p, "141.51.114.20".parse().unwrap(), 443));
+    }
+
+    #[test]
+    fn the_delegated_ipv6_prefix_and_named_networks_are_refused() {
+        let nets = vec![("2001:db8:1:2::10".parse().unwrap(), 64), ("fe80::1".parse().unwrap(), 64), ("192.168.0.17".parse().unwrap(), 24)];
+        let wide = widen_v6(&nets, 56);
+        assert_eq!(wide, vec![("2001:db8:1:2::10".parse().unwrap(), 56)]);
+        let p = Policy { dns: vec![], host: vec![], nets: [nets, wide, parse_extra("203.0.113.7, 2001:db8:9::/48")].concat() };
+        let ok = |ip: &str| allowed(&p, ip.parse().unwrap(), 443);
+        assert!(!ok("2001:db8:1:7::1"), "another /64 of the same /56 (another room's network)");
+        assert!(ok("2001:db8:1:100::1"), "past the /56");
+        assert!(!ok("203.0.113.7"), "the router's public address");
+        assert!(!ok("2001:db8:9:1::5"));
+        assert_eq!(parse_extra("nada, 10.0.0.0/8"), vec![("10.0.0.0".parse().unwrap(), 8)]);
     }
 
     #[test]

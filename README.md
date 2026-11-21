@@ -26,9 +26,14 @@ cargo test --release       # testes automáticos
 
 ## Onde ficam as coisas
 
-- Rede de cada máquina: NAT (internet e rede de casa), só internet (o padrão das cópias de sandbox: o
-  `libkalango_netguard.so`, instalado em `~/.local/lib/kalango-virtualdesk/`, entra no QEMU e recusa a rede de casa e
-  este computador; sem ele a máquina não liga) ou sem rede.
+- Rede de cada máquina: NAT (internet e rede de casa), só internet (o padrão das cópias de sandbox) ou sem rede. A
+  guarda do "só internet" (`netguard/`) vai dentro do próprio programa: a cada vez que a máquina liga ela é escrita
+  na pasta de execução da máquina, conferida byte a byte e conferida de novo no mapa de memória do QEMU. Ela recusa
+  este computador, as redes dele (com o prefixo IPv6 delegado inteiro, /56 por padrão), as redes das VPNs e o endereço
+  público do roteador quando ele responde NAT-PMP. Ajustes em `~/.config/kalango/virtualdesk/rede.json`:
+  `{"prefixo_ipv6": 48, "vpn": ["wg", "tun"], "bloquear": ["203.0.113.0/24"]}`. O que ela não vê: o endereço público
+  de um roteador sem NAT-PMP (escreva-o em `bloquear`), redes atrás de outro roteador da casa que não estejam em
+  nenhuma interface nem rota daqui, e serviços que a pessoa expõe na internet de propósito.
 - Máquinas: `$XDG_DATA_HOME/kalango/virtualdesk/maquinas/<máquina>/` (`machine.json`, `disk.qcow2`, variáveis
   UEFI, imagens dos snapshots). Imagens baixadas: `…/virtualdesk/imagens/`.
 - Sockets de cada máquina ligada: `$XDG_RUNTIME_DIR/kalango-virtualdesk/`.

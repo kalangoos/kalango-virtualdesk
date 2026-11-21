@@ -204,6 +204,11 @@ pub fn command_line(
     a
 }
 
+/// The command line a machine would start with, as one string (for checks).
+pub fn cmdline_of(m: &Machine, lib: &Library, host: &Host) -> String {
+    command_line(m, lib, host, &run_paths(lib, &m.id), StartOptions::default(), &[], host_audio()).join(" ")
+}
+
 /// Commas in a path must be doubled inside a QEMU option.
 fn qarg(p: &Path) -> String {
     p.display().to_string().replace(',', ",,")
@@ -339,12 +344,17 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     let args = command_line(m, lib, host, &paths, opts, &usb, host_audio());
     let mut cmd = Command::new(QEMU);
     cmd.args(&args);
-    // "internet only": the guard goes into QEMU, or the machine does not start (never a silently open network)
+    // "internet only": the guard (built into this program) is written into the machine's runtime folder, checked byte
+    // for byte, and goes into QEMU — or the machine does not start (never a silently open network)
     let guard = match m.network {
         NetworkMode::InternetOnly => {
-            let lib_file = host.netguard.clone().ok_or_else(no_guard)?;
-            cmd.env("LD_PRELOAD", &lib_file).env("KALANGO_NETGUARD_LOG", paths.dir.join("rede-bloqueada.log"));
-            Some(lib_file)
+            let bytes = host.netguard.ok_or_else(no_guard)?;
+            let (file, ino) = crate::guard::place(&paths.dir, bytes)?;
+            cmd.env("LD_PRELOAD", &file).env("KALANGO_NETGUARD_LOG", paths.dir.join("rede-bloqueada.log"));
+            for (k, v) in crate::netconf::guard_env() {
+                cmd.env(k, v);
+            }
+            Some((file, ino, bytes))
         }
         _ => {
             cmd.env_remove("LD_PRELOAD");
@@ -365,8 +375,8 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    if let Some(g) = guard {
-        let loaded = running_pid(lib, &m.id).is_some_and(|pid| guard_loaded(pid, &g));
+    if let Some((file, ino, bytes)) = guard {
+        let loaded = running_pid(lib, &m.id).is_some_and(|pid| crate::guard::loaded(pid, &file, ino, bytes));
         if !loaded {
             let _ = kill(lib, &m.id);
             return Err(tr("The machine was turned off: its “internet only” network could not be enforced (the guard did not load into QEMU).").into());
@@ -374,11 +384,6 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     }
     enforce_network(lib, m);
     Ok(notices)
-}
-
-/// Whether the "internet only" guard is mapped into the QEMU process.
-pub fn guard_loaded(pid: i32, lib_file: &Path) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/maps")).is_ok_and(|maps| maps.lines().any(|l| l.ends_with(&*lib_file.to_string_lossy())))
 }
 
 /// "No network": the cable unplugged. Again after every snapshot with memory is loaded (the link state comes back
@@ -795,7 +800,7 @@ mod tests {
             free_bytes: 0,
             vsock: true,
             render_node: Some("/dev/dri/renderD128".into()),
-            netguard: Some("/lib/libkalango_netguard.so".into()),
+            netguard: Some(b"guard"),
         }
     }
 
@@ -896,19 +901,6 @@ mod tests {
         assert!(e.contains("libkalango_netguard.so"), "{e}");
         assert!(!run_paths(&lib, "g").pid.exists(), "nothing was started");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn the_guard_is_found_in_the_process_maps() {
-        // this test's own process has libc mapped; a file that is not mapped is not found
-        let libc_file = std::fs::read_to_string("/proc/self/maps")
-            .unwrap()
-            .lines()
-            .find_map(|l| l.split_whitespace().nth(5).filter(|p| p.contains("libc.so")).map(PathBuf::from))
-            .unwrap();
-        let me = std::process::id() as i32;
-        assert!(guard_loaded(me, &libc_file));
-        assert!(!guard_loaded(me, Path::new("/nowhere/libkalango_netguard.so")));
     }
 
     #[test]

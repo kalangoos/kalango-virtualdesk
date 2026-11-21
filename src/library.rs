@@ -308,8 +308,9 @@ pub struct Host {
     pub vsock: bool,
     /// a GPU render node for shared 3D (virgl)
     pub render_node: Option<PathBuf>,
-    /// the library that keeps an "internet only" machine off the home network (`kalango-netguard`)
-    pub netguard: Option<PathBuf>,
+    /// the guard that keeps an "internet only" machine off the home network (`kalango-netguard`, built into this
+    /// program: `guard::BYTES`)
+    pub netguard: Option<&'static [u8]>,
 }
 
 impl Host {
@@ -347,26 +348,9 @@ impl Host {
             free_bytes,
             render_node: (0..8).map(|i| PathBuf::from(format!("/dev/dri/renderD{}", 128 + i))).find(|p| p.exists()),
             vsock: std::fs::OpenOptions::new().read(true).write(true).open("/dev/vhost-vsock").is_ok(),
-            netguard: netguard_library(),
+            netguard: Some(crate::guard::BYTES).filter(|b| !b.is_empty()),
         }
     }
-}
-
-/// The file name of the "internet only" library (built by the `netguard` crate of this workspace).
-pub const NETGUARD_FILE: &str = "libkalango_netguard.so";
-
-/// Where the "internet only" library is: `$KALANGO_VIRTUALDESK_NETGUARD`, next to this program (a cargo build puts
-/// both in `target/<profile>/`), `../lib/kalango-virtualdesk/` from it (`install.sh`), or the system's.
-pub fn netguard_library() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    let mut c: Vec<PathBuf> = std::env::var_os("KALANGO_VIRTUALDESK_NETGUARD").map(PathBuf::from).into_iter().collect();
-    if let Some(d) = exe_dir {
-        c.push(d.join(NETGUARD_FILE));
-        c.push(d.join("../lib/kalango-virtualdesk").join(NETGUARD_FILE));
-    }
-    c.push(PathBuf::from("/usr/lib/kalango-virtualdesk").join(NETGUARD_FILE));
-    // canonical: QEMU's /proc/<pid>/maps names the real file, which is how the start checks it loaded
-    c.into_iter().find(|p| p.is_file()).and_then(|p| std::fs::canonicalize(p).ok())
 }
 
 pub fn free_space(p: &Path) -> u64 {

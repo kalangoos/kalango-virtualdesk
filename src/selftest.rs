@@ -660,7 +660,7 @@ pub fn network(dir: &Path, iso: &Path) -> Result<(), String> {
     let iso = &std::fs::canonicalize(iso).map_err(|e| e.to_string())?;
     let lib = Library::at(dir.join("maquinas"));
     let host = Host::detect(&lib);
-    step("guard library", host.netguard.as_ref().map(|p| p.display().to_string()).ok_or_else(|| "libkalango_netguard.so not found".to_string()))?;
+    step("guard built in", host.netguard.map(|b| format!("{} bytes", b.len())).ok_or_else(|| "no guard in this build".to_string()))?;
     // a server on every address of this computer: what the machine must not reach unless its network is NAT
     let server = std::net::TcpListener::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     let port = server.local_addr().map_err(|e| e.to_string())?.port();
@@ -746,7 +746,9 @@ fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), 
     qemu::snapshot_load(lib, &lib.load(id)?, host, &tag, true)?;
     step("snapshot loads with internet only", Ok(format!("{} ms", t0.elapsed().as_millis())))?;
     let pid = qemu::running_pid(lib, id).ok_or("not running")?;
-    check("the guard is in QEMU", qemu::guard_loaded(pid, host.netguard.as_ref().unwrap()), pid.to_string())?;
+    let file = qemu::run_paths(lib, id).dir.join("netguard.so");
+    let ino = { use std::os::unix::fs::MetadataExt; std::fs::metadata(&file).map(|m| m.ino()).unwrap_or(0) };
+    check("the guard is in QEMU (same file, same bytes)", crate::guard::loaded(pid, &file, ino, host.netguard.unwrap()), pid.to_string())?;
     for u in local.iter().chain(&others) {
         let out = fetch(u)?;
         check(&format!("internet only refuses {u}"), !reached(&out) && out.contains("unreachable"), out.chars().take(80).collect())?;
@@ -777,15 +779,39 @@ fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), 
     // 5. fail closed: a guard that does not load into QEMU (here a file that is not a library: the loader skips it and
     // QEMU starts anyway) turns the machine off, and no guard at all does not start it
     apply(lib, host, id, S::Network(NetworkMode::InternetOnly))?;
-    let fake = lib.root.join("libkalango_netguard.so");
-    std::fs::write(&fake, "not a library").map_err(|e| e.to_string())?;
     let mut h = host.clone();
-    h.netguard = Some(fake.clone());
+    h.netguard = Some(b"not a library");
     let r = qemu::start(lib, &lib.load(id)?, &h, Default::default());
     check("a guard that does not load turns the machine off", r.is_err() && !qemu::is_running(lib, id), format!("{r:?}"))?;
     h.netguard = None;
     let r = qemu::start(lib, &lib.load(id)?, &h, Default::default());
     check("no guard: the machine does not start", r.is_err() && !qemu::is_running(lib, id), format!("{r:?}"))?;
+
+    // 6. a template whose sound card has the microphone, with a snapshot with memory: its sandbox copy (no
+    // microphone: another sound card) cannot take that memory, so it boots from the snapshot's disk — and runs
+    apply(lib, host, id, S::Network(NetworkMode::Nat))?;
+    apply(lib, host, id, S::Sound(true))?;
+    apply(lib, host, id, S::Microphone(true))?;
+    qemu::start(lib, &lib.load(id)?, host, Default::default())?;
+    std::thread::sleep(Duration::from_secs(3));
+    let tag = lib.load(id)?.next_snapshot_tag();
+    let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
+    let mut mm = lib.load(id)?;
+    mm.snapshots.push(Snapshot { tag: tag.clone(), name: "com microfone".into(), parent: None, created: crate::model::now(), with_memory: mem, description: String::new() });
+    lib.save(&mm)?;
+    qemu::kill(lib, id)?;
+    check("template with microphone: snapshot with memory", mem && qemu::cmdline_of(&lib.load(id)?, lib, host).contains("hda-duplex"), String::new())?;
+    let made = crate::tools::run(lib, "vm.clonar", &serde_json::json!({"id": id, "snapshot": tag}))?;
+    let copy = made.value["id"].as_str().unwrap_or("").to_string();
+    let running = qemu::is_running(lib, &copy);
+    let line = cmdline(lib, &copy);
+    check(
+        "its copy boots from the disk, without the microphone",
+        made.value["ligada"] == true && made.value["com_memoria"] == false && running && !line.contains("hda-duplex"),
+        made.value.to_string(),
+    )?;
+    let _ = qemu::kill(lib, &copy);
+    let _ = lib.delete(&copy);
     println!("all network modes checked");
     Ok(())
 }

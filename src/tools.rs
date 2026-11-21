@@ -226,15 +226,34 @@ pub fn needs_approval(name: &str, args: &Value) -> Result<(bool, String), String
         return Ok((true, why));
     }
     // a disposable sandbox copy (made by vm.clonar, which asked when the agent got it): what the agent does inside it,
-    // and turning it off or deleting it at the end, does not ask again. What crosses between the copy and the
-    // person's things — files copied in or out, a folder shared, a disc image of theirs — follows the person's choices
-    // like on any machine.
+    // and turning it off or deleting it at the end, does not ask again. Anything else connects the copy — which
+    // reaches the internet — to the person's devices or data: the microphone and the clipboard ask every time; files,
+    // folders and disc images follow the person's choices, with that reason.
+    let mut crossing = None;
     if name != "vm.clonar" && args.get("id").is_some() {
         if let Ok(m) = machine(&Library::open_default(), args) {
-            if m.sandbox_of.is_some() && stays_inside(name, args) {
-                return Ok((false, String::new()));
+            if m.sandbox_of.is_some() {
+                if let Some(why) = connects_senses(name, args) {
+                    return Ok((true, why));
+                }
+                if stays_inside(name, args) {
+                    return Ok((false, String::new()));
+                }
+                crossing = Some(crossing_reason(&m));
             }
         }
+    }
+    let a = ask_for(t.group);
+    if let Some(why) = crossing {
+        // the person's choice decides whether it asks; the reason says why it matters here
+        return Ok(match a {
+            Ask::Never => (false, String::new()),
+            Ask::FirstTime => {
+                let seen = policy_file()["aprovados"][t.group].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(&caller())));
+                (!seen, if seen { String::new() } else { why })
+            }
+            _ => (true, why),
+        });
     }
     let a = ask_for(t.group);
     Ok(match a {
@@ -272,13 +291,45 @@ fn widens_network(name: &str, args: &Value) -> Option<String> {
     }
 }
 
-/// Whether a call on a sandbox copy stays inside it (nothing of the person's goes in or comes out).
+/// The tools whose work stays inside a sandbox copy (they reach nothing of the person's).
+const INSIDE: &[&str] = &["vm.listar", "vm.captura_de_tela", "vm.ligar", "vm.pausar", "vm.continuar", "vm.snapshot", "vm.executar", "vm.desligar", "vm.apagar"];
+
+/// The settings of `vm.ajustes` that stay inside a copy: its own processors, memory, name, sound out, the window, and
+/// a network made narrower (wider asks every time, before this). Turning the microphone or the clipboard off too.
+const INSIDE_SETTINGS: &[&str] = &["id", "maquina", "nome", "cpus", "memoria_mb", "aninhada", "som", "tela_cheia_ao_abrir", "novo_nome", "rede"];
+
+/// Whether a call on a sandbox copy stays inside it: an allowlist — whatever is not listed (a folder shared, a file
+/// copied in or out, a disc image of the person's, a setting added later) asks as the person chose.
 fn stays_inside(name: &str, args: &Value) -> bool {
     match name {
-        "vm.pastas" => args["acao"].as_str() != Some("compartilhar"),
-        "vm.copiar_arquivo" => false,
-        "vm.ajustes" => args.get("cd").is_none_or(|c| c.is_null()),
-        _ => true,
+        t if INSIDE.contains(&t) => true,
+        "vm.pastas" => matches!(args["acao"].as_str(), Some("listar" | "parar") | None),
+        "vm.ajustes" => args.as_object().is_some_and(|o| {
+            o.iter().all(|(k, v)| INSIDE_SETTINGS.contains(&k.as_str()) || (matches!(k.as_str(), "microfone" | "area_de_transferencia") && v == &json!(false)))
+        }),
+        _ => false,
+    }
+}
+
+/// Why a call would let a sandbox copy hear the microphone or share the clipboard (they ask every time).
+fn connects_senses(name: &str, args: &Value) -> Option<String> {
+    if name != "vm.ajustes" {
+        return None;
+    }
+    if args["microfone"] == json!(true) {
+        return Some(tr("a sandbox copy, which reaches the internet, would hear your microphone: this asks every time").to_string());
+    }
+    if args["area_de_transferencia"] == json!(true) {
+        return Some(tr("a sandbox copy, which reaches the internet, would share your clipboard: this asks every time").to_string());
+    }
+    None
+}
+
+/// The reason given when something of the person's would cross into or out of a sandbox copy.
+fn crossing_reason(m: &Machine) -> String {
+    match m.network {
+        NetworkMode::None => trf("files or devices of yours would go into or out of the sandbox copy {n}", &[("n", m.name.clone())]),
+        _ => trf("files or devices of yours would go into or out of the sandbox copy {n}, which reaches the internet", &[("n", m.name.clone())]),
     }
 }
 
@@ -602,15 +653,18 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
 /// shared folder, no USB device of this computer, no microphone, no clipboard shared with this computer, no GPU of
 /// this computer (passthrough, a slice of one, or virgl drawn by it) — and the network asked for (forwarded ports
 /// only with the home network). Returns whether the template's snapshots with memory still load (not when the
-/// template's card was virgl: the copy has the plain one).
+/// template's card was virgl, or its sound card had the microphone: the copy has other devices).
 pub fn make_sandbox(m: &mut Machine, template: &str, network: NetworkMode) -> bool {
     m.sandbox_of = Some(template.to_string());
     m.shared.clear();
     m.usb.clear();
+    // the sound card with a microphone (hda-duplex) is another device than without (hda-output): its memory would
+    // not load in the copy, which then boots from the snapshot's disk, like a virgl one
+    let mic_card = m.microphone && m.sound;
     m.microphone = false;
     // (the clipboard channel is never in a snapshot: snapshots are taken with it unplugged)
     m.clipboard = false;
-    let memory_ok = m.gpu != crate::model::GpuMode::Shared3d;
+    let memory_ok = m.gpu != crate::model::GpuMode::Shared3d && !mic_card;
     m.gpu = crate::model::GpuMode::Basic;
     m.gpu_device = None;
     m.network = network;
@@ -990,7 +1044,11 @@ mod tests {
         m.gpu = GpuMode::Dedicated;
         m.gpu_device = Some("0000:0c:00.0".into());
         let mut c = m.clone();
-        assert!(make_sandbox(&mut c, "modelo", NetworkMode::InternetOnly));
+        // with the microphone, the template's memory does not fit the copy's devices: it boots from the disk
+        assert!(!make_sandbox(&mut c, "modelo", NetworkMode::InternetOnly));
+        let mut quiet = m.clone();
+        quiet.microphone = false;
+        assert!(make_sandbox(&mut quiet, "modelo", NetworkMode::InternetOnly), "no virgl, no microphone: memory loads");
         assert_eq!(c.sandbox_of.as_deref(), Some("modelo"));
         assert!(c.shared.is_empty() && c.usb.is_empty() && c.forwards.is_empty());
         assert!(!c.microphone && !c.clipboard);
@@ -1050,6 +1108,26 @@ mod tests {
         }
         set_ask("ajustes", Ask::Always).unwrap();
         assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", "cd": "/tmp/x.iso"})).unwrap().0, "a disc image of the person's");
+        // the reason says why: a copy with internet
+        let (_, why) = needs_approval("vm.copiar_arquivo", &json!({"id": "caixa-1", "de": "/tmp/x", "para": "/root/x"})).unwrap();
+        assert!(why.contains("sandbox copy") && why.contains("internet"), "{why}");
+        // the microphone and the clipboard ask every time, whatever the person chose for settings
+        set_ask("ajustes", Ask::Never).unwrap();
+        for k in ["microfone", "area_de_transferencia"] {
+            assert!(needs_approval("vm.ajustes", &json!({"id": "caixa-1", k: true})).unwrap().0, "{k} on");
+            assert!(!needs_approval("vm.ajustes", &json!({"id": "caixa-1", k: false})).unwrap().0, "{k} off stays inside");
+        }
+        // an allowlist: what stays inside does not ask; anything not listed follows the person's choice
+        set_ask("ajustes", Ask::Always).unwrap();
+        for a in [json!({"id": "caixa-1", "cpus": 2}), json!({"id": "caixa-1", "memoria_mb": 1024, "som": false}), json!({"id": "caixa-1", "novo_nome": "x"})] {
+            assert!(!needs_approval("vm.ajustes", &a).unwrap().0, "{a}");
+        }
+        for a in [json!({"id": "caixa-1", "usb": "0781:5581"}), json!({"id": "caixa-1", "gpu": "dedicada"}), json!({"id": "caixa-1", "cd": ""})] {
+            assert!(needs_approval("vm.ajustes", &a).unwrap().0, "{a}");
+        }
+        assert!(needs_approval("vm.pastas", &json!({"id": "caixa-1", "acao": "montar"})).unwrap().0, "an action not listed");
+        assert!(!needs_approval("vm.pastas", &json!({"id": "caixa-1", "acao": "listar"})).unwrap().0);
+        set_ask("ajustes", Ask::Always).unwrap();
         assert!(!needs_approval("vm.pastas", &json!({"id": "caixa-1", "acao": "parar", "etiqueta": "x"})).unwrap().0);
         // opening its network wider asks every time, even when the person said "never" for settings
         set_ask("ajustes", Ask::Never).unwrap();

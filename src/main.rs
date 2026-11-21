@@ -4,6 +4,8 @@
 mod agent;
 mod catalog;
 mod gpu;
+mod guard;
+mod netconf;
 mod guest;
 mod gui;
 mod i18n;
