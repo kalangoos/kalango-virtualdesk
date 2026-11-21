@@ -1,32 +1,146 @@
-//! Desempenho (frame "Desempenho"): the running machines' processor, memory, disk and network, measured every second
-//! on their QEMU processes; one big chart for the chosen machine and a sparkline for each.
+//! Desempenho (frame 31 "Desempenho (redesenho)"): first, each machine in plain words ("O Estúdio está sem memória");
+//! then how much of this computer each machine takes; then live charts — processor, memory (used, with a thin line for
+//! what it was given), GPU, disk and network — one line per machine in the machine's colour (the same on every
+//! screen), with units and the time window; and what the agent suggests, one click each.
+//!
+//! Everything is measured every second on each machine's QEMU process (perf.rs); this computer's own use comes from
+//! /proc/stat and /proc/meminfo.
 
 use super::widgets::*;
 use super::{theme, Change, RunState, Ui};
 use crate::i18n::{tr, trf};
-use crate::model::bytes_label;
+use crate::model::{bytes_label, memory_label, Machine};
 use crate::perf::rate_label;
 use gtk::prelude::*;
 use gtk::Align;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
-type Series = Rc<RefCell<Vec<f64>>>;
+/// The data of one chart: per series (colour token, values 0..1 of the scale, reserved level 0..1), the scale labels.
+#[derive(Default)]
+struct ChartData {
+    series: Vec<(&'static str, Vec<f64>, Option<f64>)>,
+    scale: [String; 3],
+}
+
+struct Chart {
+    root: gtk::Box,
+    value: gtk::Label,
+    unit: gtk::Label,
+    area: gtk::DrawingArea,
+    data: Rc<RefCell<ChartData>>,
+    ticks: Vec<gtk::Label>,
+    scale: Vec<gtk::Label>,
+}
+
+fn chart(title: &str) -> Chart {
+    let root = vbox(2, "ka-cartao ka-grafico");
+    root.append(&caps(title));
+    let value = label("—", "ka-grande");
+    value.set_margin_top(4);
+    root.append(&value);
+    let unit = line("", "ka-fraco2");
+    root.append(&unit);
+    let data: Rc<RefCell<ChartData>> = Rc::default();
+    let area = gtk::DrawingArea::new();
+    area.set_content_height(120);
+    area.set_hexpand(true);
+    area.set_vexpand(true);
+    area.set_margin_top(12);
+    let d = data.clone();
+    area.set_draw_func(move |_, cr, width, height| {
+        let d = d.borrow();
+        let left = 0.0;
+        let (gw, gh) = (width as f64 - left, height as f64 - 2.0);
+        // the grid (its scale is the labels at the left)
+        for i in 0..3 {
+            let y = 1.0 + gh * i as f64 / 2.0;
+            theme::source(cr, "border", 1.0);
+            cr.rectangle(left, y.round(), gw, 1.0);
+            let _ = cr.fill();
+        }
+        for (tok, v, reserved) in &d.series {
+            if let Some(r) = reserved {
+                let y = 1.0 + gh * (1.0 - r.clamp(0.0, 1.0));
+                theme::source(cr, tok, 0.5);
+                cr.set_line_width(1.0);
+                cr.move_to(left, y);
+                cr.line_to(left + gw, y);
+                let _ = cr.stroke();
+            }
+            if v.len() < 2 {
+                continue;
+            }
+            for (i, y) in v.iter().enumerate() {
+                let x = left + gw * i as f64 / (v.len() - 1) as f64;
+                let y = 1.0 + gh * (1.0 - y.clamp(0.0, 1.0));
+                if i == 0 {
+                    cr.move_to(x, y);
+                } else {
+                    cr.line_to(x, y);
+                }
+            }
+            theme::source(cr, tok, 1.0);
+            cr.set_line_width(1.5);
+            cr.set_line_join(gtk::cairo::LineJoin::Round);
+            let _ = cr.stroke();
+        }
+    });
+    let plot = hbox(8, "");
+    plot.set_vexpand(true);
+    let sc = vbox(0, "");
+    sc.set_size_request(36, -1);
+    sc.set_margin_top(12);
+    let mut scale = vec![];
+    for (i, a) in [Align::Start, Align::Center, Align::End].into_iter().enumerate() {
+        let l = label("", "ka-escala");
+        l.set_xalign(0.0);
+        l.set_valign(a);
+        l.set_vexpand(i == 1);
+        sc.append(&l);
+        scale.push(l);
+    }
+    plot.append(&sc);
+    plot.append(&area);
+    root.append(&plot);
+    let tr_row = hbox(0, "");
+    tr_row.set_margin_start(44);
+    let mut ticks = vec![];
+    for (i, a) in [Align::Start, Align::Center, Align::End].into_iter().enumerate() {
+        let l = label("", "ka-escala");
+        l.set_halign(a);
+        l.set_hexpand(true);
+        if i == 1 {
+            l.set_xalign(0.5);
+        }
+        tr_row.append(&l);
+        ticks.push(l);
+    }
+    root.append(&tr_row);
+    Chart { root, value, unit, area, data, ticks, scale }
+}
 
 struct Page {
     sub: gtk::Label,
-    tiles: Vec<(gtk::Label, gtk::Label, gtk::DrawingArea, Series)>,
-    chart: gtk::DrawingArea,
-    chart_cpu: Series,
-    chart_mem: Series,
-    chart_title: gtk::Label,
-    chart_sub: gtk::Label,
-    now: gtk::Label,
-    list: gtk::Box,
+    summaries: gtk::FlowBox,
+    summary_key: RefCell<String>,
+    share_legend: gtk::Box,
+    share_cpu: (gtk::Box, gtk::Label),
+    share_mem: (gtk::Box, gtk::Label),
+    legend: gtk::Box,
+    cpu: Chart,
+    mem: Chart,
+    gpu: Chart,
+    disk: Chart,
+    net: Chart,
     tips: gtk::Box,
-    chosen: RefCell<Option<String>>,
+    tips_key: RefCell<String>,
     window: Cell<usize>,
-    list_key: RefCell<String>,
+    host_prev: Cell<Option<(u64, u64)>>,
+    host_cpu: Cell<f64>,
+    gpu_hist: RefCell<VecDeque<f64>>,
+    gpu_busy: Cell<bool>,
 }
 
 pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
@@ -40,147 +154,119 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     h.append(&t);
     let (seg, btns) = segmented(&[tr("1 minute"), tr("10 minutes"), tr("1 hour")], 0);
     seg.set_size_request(300, -1);
+    seg.set_valign(Align::Start);
     h.append(&seg);
     col.append(&h);
-    let trow = hbox(16, "");
-    trow.set_homogeneous(true);
-    trow.set_margin_top(20);
-    let mut tiles = vec![];
-    for (t, tok) in [(tr("Processor"), "teal"), (tr("Memory"), "gold"), (tr("Disk"), "blue"), (tr("Network"), "purple")] {
-        let k = vbox(4, "ka-cartao ka-tile-desempenho");
-        k.append(&caps(t));
-        let v = label("—", "ka-grande");
-        v.set_margin_top(6);
-        k.append(&v);
+
+    // 1 · each machine in plain words
+    let summaries = gtk::FlowBox::new();
+    summaries.set_selection_mode(gtk::SelectionMode::None);
+    summaries.set_homogeneous(true);
+    summaries.set_min_children_per_line(1);
+    summaries.set_max_children_per_line(3);
+    summaries.set_column_spacing(16);
+    summaries.set_row_spacing(16);
+    summaries.set_margin_top(20);
+    col.append(&summaries);
+
+    // 2 · how much of this computer each machine takes
+    let share = vbox(10, "ka-cartao ka-cartao-parte");
+    share.set_margin_top(16);
+    let sh = hbox(8, "");
+    let c = caps(tr("How much of this computer each machine takes"));
+    c.set_hexpand(true);
+    c.set_xalign(0.0);
+    sh.append(&c);
+    let share_legend = hbox(16, "");
+    sh.append(&share_legend);
+    share.append(&sh);
+    let bar_row = |title: &str| {
+        let r = hbox(16, "");
+        let t = vbox(1, "");
+        t.set_size_request(170, -1);
+        t.set_hexpand(false);
+        t.append(&line(title, "ka-texto-forte"));
         let s = line("", "ka-fraco2");
-        k.append(&s);
-        let (da, data) = sparkline(34, tok, true);
-        da.set_margin_top(10);
-        k.append(&da);
-        trow.append(&k);
-        tiles.push((v, s, da, data));
-    }
-    col.append(&trow);
-    let row = hbox(16, "");
-    row.set_margin_top(16);
-    row.set_vexpand(true);
-    let big = vbox(0, "ka-cartao ka-grafico");
-    big.set_hexpand(true);
-    let bh = hbox(8, "");
-    let bt = vbox(4, "");
-    bt.set_hexpand(true);
-    let chart_title = label("", "ka-titulo3");
-    let chart_sub = label("", "ka-fraco");
-    bt.append(&chart_title);
-    bt.append(&chart_sub);
-    bh.append(&bt);
-    for (t, tok) in [(tr("Processor"), "teal"), (tr("Memory"), "gold")] {
-        bh.append(&dot(tok));
-        let l = label(t, "ka-texto2");
-        l.set_margin_end(8);
-        bh.append(&l);
-    }
-    big.append(&bh);
-    let chart = gtk::DrawingArea::new();
-    chart.set_vexpand(true);
-    chart.set_content_height(300);
-    chart.set_margin_top(20);
-    big.append(&chart);
-    let now = label("", "ka-texto2");
-    now.set_margin_top(14);
-    big.append(&now);
-    row.append(&big);
-    let right = vbox(0, "ka-cartao ka-por-maquina");
-    right.set_size_request(440, -1);
-    right.append(&caps(tr("Per machine")));
-    let list = vbox(8, "");
-    list.set_margin_top(12);
-    right.append(&list);
-    let tips = vbox(8, "");
-    tips.set_margin_top(16);
-    right.append(&tips);
-    row.append(&right);
-    col.append(&row);
-    let chart_cpu: Series = Rc::new(RefCell::new(vec![]));
-    let chart_mem: Series = Rc::new(RefCell::new(vec![]));
-    {
-        let (c, m) = (chart_cpu.clone(), chart_mem.clone());
-        chart.set_draw_func(move |_, cr, w, h| {
-            let (w, h) = (w as f64, h as f64 - 20.0);
-            for i in 0..5 {
-                let y = (h * i as f64 / 4.0).round() + 0.5;
-                theme::source(cr, "border", 1.0);
-                cr.set_line_width(1.0);
-                cr.move_to(0.0, y);
-                cr.line_to(w, y);
-                let _ = cr.stroke();
-                theme::source(cr, "dim", 1.0);
-                cr.set_font_size(10.0);
-                cr.move_to(0.0, y + 12.0);
-                let _ = cr.show_text(&format!("{}%", 100 - i * 25));
-            }
-            for (data, tok, area) in [(c.borrow(), "teal", true), (m.borrow(), "gold", false)] {
-                if data.len() < 2 {
-                    continue;
-                }
-                let pt = |i: usize, v: f64| (w * i as f64 / (data.len() - 1) as f64, h * (1.0 - v.clamp(0.0, 1.0)));
-                if area {
-                    cr.move_to(0.0, h);
-                    for (i, v) in data.iter().enumerate() {
-                        let (x, y) = pt(i, *v);
-                        cr.line_to(x, y);
-                    }
-                    cr.line_to(w, h);
-                    cr.close_path();
-                    theme::source(cr, tok, 0.14);
-                    let _ = cr.fill();
-                }
-                for (i, v) in data.iter().enumerate() {
-                    let (x, y) = pt(i, *v);
-                    if i == 0 {
-                        cr.move_to(x, y)
-                    } else {
-                        cr.line_to(x, y)
-                    }
-                }
-                theme::source(cr, tok, 1.0);
-                cr.set_line_width(1.5);
-                let _ = cr.stroke();
-            }
-        });
-    }
+        t.append(&s);
+        r.append(&t);
+        let bar = hbox(0, "ka-trilho-parte");
+        bar.set_hexpand(true);
+        bar.set_valign(Align::Center);
+        r.append(&bar);
+        share.append(&r);
+        (bar, s)
+    };
+    let share_cpu = bar_row(tr("Processor"));
+    let share_mem = bar_row(tr("Memory"));
+    col.append(&share);
+
+    // 3 · the charts
+    let legend = hbox(16, "");
+    legend.set_margin_top(18);
+    col.append(&legend);
+    let grid = gtk::Grid::new();
+    grid.set_column_spacing(16);
+    grid.set_row_spacing(16);
+    grid.set_column_homogeneous(true);
+    grid.set_margin_top(10);
+    let (cpu, mem, gpu, disk, net) = (chart(tr("Processor")), chart(tr("Memory")), chart(tr("GPU")), chart(tr("Disk")), chart(tr("Network")));
+    grid.attach(&cpu.root, 0, 0, 1, 1);
+    grid.attach(&mem.root, 1, 0, 1, 1);
+    grid.attach(&gpu.root, 2, 0, 1, 1);
+    grid.attach(&disk.root, 0, 1, 1, 1);
+    grid.attach(&net.root, 1, 1, 1, 1);
+    // 4 · what the agent suggests
+    let tips = vbox(0, "ka-cartao ka-sugestoes-agente");
+    grid.attach(&tips, 2, 1, 1, 1);
+    col.append(&grid);
+
     let p = Rc::new(Page {
         sub,
-        tiles,
-        chart,
-        chart_cpu,
-        chart_mem,
-        chart_title,
-        chart_sub,
-        now,
-        list,
+        summaries,
+        summary_key: RefCell::new(String::new()),
+        share_legend,
+        share_cpu,
+        share_mem,
+        legend,
+        cpu,
+        mem,
+        gpu,
+        disk,
+        net,
         tips,
-        chosen: RefCell::new(None),
+        tips_key: RefCell::new(String::new()),
         window: Cell::new(60),
-        list_key: RefCell::new(String::new()),
+        host_prev: Cell::new(None),
+        host_cpu: Cell::new(0.0),
+        gpu_hist: RefCell::new(VecDeque::new()),
+        gpu_busy: Cell::new(false),
     });
     for (i, b) in btns.iter().enumerate() {
-        let (u, p2) = (ui.clone(), p.clone());
+        let (u, p2, all) = (ui.clone(), p.clone(), btns.clone());
         b.connect_clicked(move |_| {
             p2.window.set([60, 600, 3600][i]);
+            for (j, x) in all.iter().enumerate() {
+                if i == j {
+                    x.add_css_class("ativo");
+                } else {
+                    x.remove_css_class("ativo");
+                }
+            }
             update(&u, &p2);
         });
     }
     {
         let p2 = p.clone();
         ui.on_change(move |u, c| {
-            if u.page() == "desempenho" && matches!(c, Change::Live | Change::Machines) {
+            if matches!(c, Change::Live | Change::Machines) && u.page() == "desempenho" {
                 update(u, &p2);
             }
         });
         let p3 = p.clone();
         ui.on_page(move |u, page| {
             if page == "desempenho" {
+                p3.summary_key.borrow_mut().clear();
+                p3.tips_key.borrow_mut().clear();
                 update(u, &p3);
             }
         });
@@ -191,211 +277,523 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     sc.upcast()
 }
 
+/// One machine in plain words: (title, details, alert). Pure, tested.
+pub fn in_words(
+    name: &str,
+    state: RunState,
+    cpu_of_its_own: f64,
+    mem_used: u64,
+    mem_given_mb: u64,
+    full_for_s: usize,
+    idle_for_s: usize,
+) -> (String, String, bool) {
+    let given = mem_given_mb as f64 * 1048576.0;
+    let used = trf("{u} of {g}", &[("u", bytes_label(mem_used.min(given as u64))), ("g", memory_label(mem_given_mb))]);
+    match state {
+        RunState::Paused => (
+            trf("{n} is paused", &[("n", name.to_string())]),
+            trf("holds {m} of this computer's memory · it continues where it stopped", &[("m", memory_label(mem_given_mb))]),
+            false,
+        ),
+        _ if full_for_s >= 30 => (
+            trf("{n} is out of memory", &[("n", name.to_string())]),
+            trf("{u} for {t} · it may be using its disk as memory", &[("u", used), ("t", duration(full_for_s))]),
+            true,
+        ),
+        _ if cpu_of_its_own >= 0.3 => (
+            trf("{n} is working", &[("n", name.to_string())]),
+            trf("CPU {c}% of its processors · memory {u}", &[("c", format!("{:.0}", cpu_of_its_own * 100.0)), ("u", used)]),
+            false,
+        ),
+        _ => (
+            trf("{n} is calm", &[("n", name.to_string())]),
+            if idle_for_s >= 600 {
+                trf(
+                    "CPU {c}% · memory {u} · nothing happening for {t}",
+                    &[("c", format!("{:.0}", cpu_of_its_own * 100.0)), ("u", used), ("t", duration(idle_for_s))],
+                )
+            } else {
+                trf("CPU {c}% · memory {u}", &[("c", format!("{:.0}", cpu_of_its_own * 100.0)), ("u", used)])
+            },
+            false,
+        ),
+    }
+}
+
+fn duration(s: usize) -> String {
+    if s >= 3600 {
+        trf("{n} h", &[("n", (s / 3600).to_string())])
+    } else if s >= 60 {
+        trf("{n} min", &[("n", (s / 60).to_string())])
+    } else {
+        trf("{n} s", &[("n", s.to_string())])
+    }
+}
+
+/// How long the last samples kept a condition true (in seconds, one sample per second).
+fn streak(v: &[f64], f: impl Fn(f64) -> bool) -> usize {
+    v.iter().rev().take_while(|x| f(**x)).count()
+}
+
+/// Averages a series down to at most `max` points (an hour of seconds would be too fine to draw).
+fn shrink(v: Vec<f64>, max: usize) -> Vec<f64> {
+    if v.len() <= max {
+        return v;
+    }
+    let k = v.len().div_ceil(max);
+    v.chunks(k).map(|c| c.iter().sum::<f64>() / c.len() as f64).collect()
+}
+
+/// A tidy top for a chart's scale: 1, 2, 5 × 10ⁿ.
+fn nice(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    let p = 10f64.powf(x.log10().floor());
+    for m in [1.0, 2.0, 5.0, 10.0] {
+        if x <= m * p {
+            return m * p;
+        }
+    }
+    10.0 * p
+}
+
+/// This computer's processor use since the last call (all its processors, 0..1) and its memory in use.
+fn host_now(p: &Page) -> (f64, u64, u64) {
+    if let Ok(s) = std::fs::read_to_string("/proc/stat") {
+        if let Some(l) = s.lines().next() {
+            let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+            let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
+            let total: u64 = v.iter().take(8).sum();
+            if let Some((pt, pi)) = p.host_prev.get() {
+                let (dt, di) = (total.saturating_sub(pt), idle.saturating_sub(pi));
+                if dt > 0 {
+                    p.host_cpu.set(1.0 - di as f64 / dt as f64);
+                }
+            }
+            p.host_prev.set(Some((total, idle)));
+        }
+    }
+    let mi = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let kv = |k: &str| {
+        mi.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024
+    };
+    (p.host_cpu.get(), kv("MemTotal:").saturating_sub(kv("MemAvailable:")), kv("MemTotal:"))
+}
+
+fn set_share(bar: &gtk::Box, parts: &[(&'static str, f64, String)]) {
+    while let Some(c) = bar.first_child() {
+        bar.remove(&c);
+    }
+    let width = bar.width().max(400) as f64;
+    for (tok, frac, lab) in parts {
+        let w = (frac.clamp(0.0, 1.0) * width).round() as i32;
+        if w < 1 {
+            continue;
+        }
+        let seg = hbox(0, "ka-parte");
+        seg.add_css_class(&color_class(tok));
+        seg.set_size_request(w, 14);
+        seg.set_hexpand(false);
+        seg.set_tooltip_text(Some(lab));
+        bar.append(&seg);
+    }
+    let rest = hbox(0, "ka-parte-livre");
+    rest.set_hexpand(true);
+    rest.set_size_request(-1, 14);
+    bar.append(&rest);
+}
+
 fn update(ui: &Rc<Ui>, p: &Rc<Page>) {
     let ms = ui.machines.borrow().clone();
-    let on: Vec<_> = ms.iter().filter(|m| matches!(ui.state(&m.id), RunState::Running | RunState::Paused)).cloned().collect();
+    let on: Vec<Machine> = ms.iter().filter(|m| matches!(ui.state(&m.id), RunState::Running | RunState::Paused)).cloned().collect();
     let host = ui.host.borrow().clone();
+    let n = p.window.get();
+    let win = match n {
+        60 => tr("1 minute"),
+        600 => tr("10 minutes"),
+        _ => tr("1 hour"),
+    };
     p.sub.set_text(&if on.is_empty() {
         tr("No machine running").to_string()
     } else {
-        trf("{n} running · measured every second, straight from each one's process", &[("n", on.len().to_string())])
+        trf("{n} machines on · measured every second, straight from each one's process", &[("n", on.len().to_string())])
     });
-    let n = p.window.get();
     let live = ui.live.borrow();
-    // totals
-    let mut cpu = vec![0.0; n];
-    let mut mem = vec![0.0; n];
-    let mut disk = vec![0.0; n];
-    let mut net = vec![0.0; n];
-    let (mut c_now, mut m_now, mut r_now, mut w_now, mut rx_now, mut tx_now, mut reserved) = (0.0, 0u64, 0.0, 0.0, 0.0, 0.0, 0u64);
+    let given = |m: &Machine| m.memory_mb as f64 * 1048576.0;
+
+    // 1 · in words
+    let mut words = vec![];
     for m in &on {
-        reserved += m.memory_mb;
-        if let Some(l) = live.get(&m.id) {
-            for (i, v) in l.hist.series(n, |r| r.cpu).iter().enumerate() {
-                cpu[i] += v;
+        let Some(l) = live.get(&m.id) else { continue };
+        let mc = m.cpus.max(1) as f64 / host.cpus.max(1) as f64;
+        let mem = l.hist.series(600, |r| r.rss as f64 / given(m));
+        let cpu = l.hist.series(600, |r| r.cpu / mc);
+        let (t, s, alert) = in_words(
+            &m.name,
+            ui.state(&m.id),
+            l.hist.now().cpu / mc,
+            l.hist.now().rss,
+            m.memory_mb,
+            streak(&mem, |x| x > 0.95),
+            streak(&cpu, |x| x < 0.02),
+        );
+        words.push((m.clone(), t, s, alert));
+    }
+    let key = words.iter().map(|w| format!("{}{}{}", w.0.id, w.1, w.3)).collect::<String>();
+    if *p.summary_key.borrow() != key {
+        *p.summary_key.borrow_mut() = key;
+        while let Some(c) = p.summaries.first_child() {
+            p.summaries.remove(&c);
+        }
+        for (m, t, _, alert) in &words {
+            let k = hbox(12, "ka-cartao ka-resumo-maquina");
+            if *alert {
+                k.add_css_class("alerta");
             }
-            for (i, v) in l.hist.series(n, |r| r.rss as f64 / (host.memory_mb.max(1) as f64 * 1048576.0)).iter().enumerate() {
-                mem[i] += v;
+            let lg = gtk::Overlay::new();
+            lg.set_child(Some(&os_logo(&machine_system(m), 28)));
+            let d = dot(machine_color(ui, &m.id));
+            d.add_css_class("ka-ponto-logo");
+            d.set_halign(Align::End);
+            d.set_valign(Align::End);
+            lg.add_overlay(&d);
+            lg.set_valign(Align::Start);
+            k.append(&lg);
+            let v = vbox(3, "");
+            v.set_hexpand(true);
+            v.append(&line(t, "ka-texto-forte"));
+            let s = para("", "ka-fraco2");
+            s.set_widget_name(&format!("resumo-{}", m.id));
+            v.append(&s);
+            if *alert {
+                let more = (m.memory_mb + 4096).min(host.memory_mb.saturating_sub(2048).max(m.memory_mb));
+                let r = hbox(10, "");
+                r.set_margin_top(6);
+                let b = button(&trf("Give it {m} more", &[("m", memory_label(more - m.memory_mb))]), "secundario");
+                let (u, id) = (ui.clone(), m.id.clone());
+                b.connect_clicked(move |_| give_memory(&u, &id, more));
+                r.append(&b);
+                r.append(&label(tr("at the next start · asks first"), "ka-fraco2"));
+                v.append(&r);
             }
-            for (i, v) in l.hist.series(n, |r| (r.read_per_s + r.write_per_s) / 104_857_600.0).iter().enumerate() {
-                disk[i] += v;
-            }
-            for (i, v) in l.hist.series(n, |r| r.net_rx_per_s.unwrap_or(0.0) / 10_485_760.0).iter().enumerate() {
-                net[i] += v;
-            }
-            let r = l.hist.now();
-            c_now += r.cpu;
-            m_now += r.rss;
-            r_now += r.read_per_s;
-            w_now += r.write_per_s;
-            rx_now += r.net_rx_per_s.unwrap_or(0.0);
-            tx_now += r.net_tx_per_s.unwrap_or(0.0);
+            k.append(&v);
+            p.summaries.insert(&k, -1);
         }
     }
-    let vals = [
-        (format!("{:.0}%", c_now * 100.0), trf("of the {n} CPUs of this computer", &[("n", host.cpus.to_string())]), cpu),
-        (
-            bytes_label(m_now),
-            trf(
-                "of {r} reserved · {t} in all",
-                &[("r", crate::model::memory_label(reserved)), ("t", crate::model::memory_label(host.memory_mb / 1024 * 1024))],
-            ),
-            mem,
-        ),
-        (rate_label(r_now + w_now), trf("read {r} · write {w}", &[("r", rate_label(r_now)), ("w", rate_label(w_now))]), disk),
-        (
-            rate_label(rx_now + tx_now),
-            if rx_now + tx_now > 0.0 {
-                trf("receiving {r} · sending {t}", &[("r", rate_label(rx_now)), ("t", rate_label(tx_now))])
-            } else {
-                tr("measured by the guest agent").to_string()
-            },
-            net,
-        ),
-    ];
-    for ((v, s, da, data), (a, b, series)) in p.tiles.iter().zip(vals) {
-        v.set_text(&a);
-        s.set_text(&b);
-        *data.borrow_mut() = series;
-        da.queue_draw();
-    }
-    // the chosen machine
-    if p.chosen.borrow().as_ref().is_none_or(|c| !on.iter().any(|m| &m.id == c)) {
-        *p.chosen.borrow_mut() = on.first().map(|m| m.id.clone());
-    }
-    let chosen = p.chosen.borrow().clone();
-    match chosen.as_ref().and_then(|c| ui.machine(c)) {
-        Some(m) => {
-            p.chart_title.set_text(&m.name);
-            let since = live.get(&m.id).and_then(|l| l.since).map(super::library_page::ago).unwrap_or_default();
-            p.chart_sub.set_text(&format!(
-                "{} · {} · {} · {}",
-                m.os,
-                super::library_page::cpus_label(m.cpus),
-                crate::model::memory_label(m.memory_mb),
-                since
-            ));
-            if let Some(l) = live.get(&m.id) {
-                let mc = m.cpus.max(1) as f64 / host.cpus.max(1) as f64;
-                *p.chart_cpu.borrow_mut() = l.hist.series(n, |r| r.cpu / mc);
-                *p.chart_mem.borrow_mut() = l.hist.series(n, |r| r.rss as f64 / (m.memory_mb as f64 * 1048576.0));
-                let r = l.hist.now();
-                let gpu = super::gpu_page::usage_text(ui, &m).map(|g| format!(" · {g}")).unwrap_or_default();
-                p.now.set_text(
-                    &(trf(
-                        "Now: CPU {c}% · memory {m} of {t} · disk {d} · network ↓ {n}",
-                        &[
-                            ("c", format!("{:.0}", r.cpu / mc * 100.0)),
-                            ("m", bytes_label(r.rss)),
-                            ("t", crate::model::memory_label(m.memory_mb)),
-                            ("d", rate_label(r.read_per_s + r.write_per_s)),
-                            ("n", r.net_rx_per_s.map(rate_label).unwrap_or_else(|| "—".into())),
-                        ],
-                    ) + &gpu),
-                );
+    for (m, _, s, _) in &words {
+        let mut c = p.summaries.first_child();
+        while let Some(w) = c {
+            if let Some(l) = find_label(&w, &format!("resumo-{}", m.id)) {
+                l.set_text(s);
             }
-        }
-        None => {
-            p.chart_title.set_text(tr("No machine running"));
-            p.chart_sub.set_text(tr("Start a machine to see its processor and memory here."));
-            p.chart_cpu.borrow_mut().clear();
-            p.chart_mem.borrow_mut().clear();
-            p.now.set_text("");
+            c = w.next_sibling();
         }
     }
-    p.chart.queue_draw();
-    // per machine list: rebuilt when the set changes, values updated in place
-    let key = format!("{:?}|{:?}", on.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), chosen);
-    if *p.list_key.borrow() != key {
-        *p.list_key.borrow_mut() = key;
-        while let Some(c) = p.list.first_child() {
-            p.list.remove(&c);
+
+    // 2 · shares of this computer
+    let (host_cpu, host_mem, host_total) = host_now(p);
+    let total = host_total.max(1) as f64;
+    let mut cpu_parts = vec![];
+    let mut mem_parts = vec![];
+    let (mut vm_cpu, mut vm_mem) = (0.0, 0u64);
+    for m in &on {
+        let Some(l) = live.get(&m.id) else { continue };
+        let r = l.hist.now();
+        let short = m.name.split_whitespace().next().unwrap_or(&m.name).to_string();
+        cpu_parts.push((machine_color(ui, &m.id), r.cpu, format!("{short} · {:.1} CPUs", r.cpu * host.cpus as f64)));
+        mem_parts.push((machine_color(ui, &m.id), r.rss as f64 / total, format!("{short} · {}", bytes_label(r.rss))));
+        vm_cpu += r.cpu;
+        vm_mem += r.rss;
+    }
+    let own_cpu = (host_cpu - vm_cpu).max(0.0);
+    let own_mem = host_mem.saturating_sub(vm_mem);
+    cpu_parts.push(("dim", own_cpu, format!("{} · {:.1} CPUs", tr("this computer itself"), own_cpu * host.cpus as f64)));
+    mem_parts.push(("dim", own_mem as f64 / total, format!("{} · {}", tr("this computer itself"), bytes_label(own_mem))));
+    set_share(&p.share_cpu.0, &cpu_parts);
+    set_share(&p.share_mem.0, &mem_parts);
+    p.share_cpu.1.set_text(&trf("{n} CPUs · {u} in use", &[("n", host.cpus.to_string()), ("u", format!("{:.0}%", host_cpu * 100.0))]));
+    p.share_mem.1.set_text(&trf("{t} · {u} in use", &[("t", bytes_label(host_total)), ("u", bytes_label(host_mem))]));
+    let legend_key: Vec<String> = on.iter().map(|m| m.id.clone()).collect();
+    if p.legend.widget_name() != legend_key.join(",") {
+        p.legend.set_widget_name(&legend_key.join(","));
+        for b in [&p.legend, &p.share_legend] {
+            while let Some(c) = b.first_child() {
+                b.remove(&c);
+            }
         }
         for m in &on {
-            let r = vbox(6, "ka-linha-desempenho");
-            if chosen.as_deref() == Some(&m.id) {
-                r.add_css_class("escolhido");
+            for (b, name) in [(&p.legend, m.name.clone()), (&p.share_legend, m.name.split_whitespace().next().unwrap_or(&m.name).to_string())] {
+                let r = hbox(6, "");
+                let d = dot(machine_color(ui, &m.id));
+                d.set_valign(Align::Center);
+                r.append(&d);
+                r.append(&label(&name, "ka-texto2"));
+                b.append(&r);
             }
-            let h = hbox(6, "");
-            h.append(&dot(if ui.state(&m.id) == RunState::Paused { "gold" } else { "teal" }));
-            h.append(&line(&m.name, "ka-texto-forte"));
-            r.append(&h);
-            let s = label("", "ka-fraco");
-            s.set_widget_name(&format!("v-{}", m.id));
-            r.append(&s);
-            let (da, data) = sparkline(24, "teal", false);
-            da.set_widget_name(&format!("g-{}", m.id));
-            unsafe {
-                da.set_data("serie", data);
-            }
-            r.append(&da);
-            let gc = gtk::GestureClick::new();
-            let (u, p2, id) = (ui.clone(), p.clone(), m.id.clone());
-            gc.connect_released(move |_, _, _, _| {
-                *p2.chosen.borrow_mut() = Some(id.clone());
-                update(&u, &p2);
-            });
-            r.add_controller(gc);
-            p.list.append(&r);
         }
-        if on.is_empty() {
-            p.list.append(&label(tr("Nothing running now."), "ka-fraco"));
+        for (tok, t) in [("dim", tr("this computer itself")), ("control", tr("free"))] {
+            let r = hbox(6, "");
+            let d = dot(tok);
+            d.set_valign(Align::Center);
+            r.append(&d);
+            r.append(&label(t, "ka-texto2"));
+            p.share_legend.append(&r);
+        }
+        if !on.is_empty() {
+            let note = label(tr("thin line: the memory given to the machine"), "ka-fraco2");
+            note.set_margin_start(24);
+            p.legend.append(&note);
         }
     }
-    let mut c = p.list.first_child();
-    while let Some(row) = c {
-        let mut x = row.first_child();
-        while let Some(w) = x {
-            let name = w.widget_name().to_string();
-            if let Some(id) = name.strip_prefix("v-") {
-                if let (Some(l), Some(m)) = (live.get(id), ui.machine(id)) {
-                    let r = l.hist.now();
-                    let st = if ui.state(id) == RunState::Paused {
-                        tr("paused").to_string()
-                    } else {
-                        format!("CPU {:.0}%", r.cpu * host.cpus as f64 / m.cpus.max(1) as f64 * 100.0)
-                    };
-                    if let Some(lb) = w.downcast_ref::<gtk::Label>() {
-                        lb.set_text(&format!("{st} · {}", bytes_label(r.rss)));
-                    }
-                }
-            }
-            if let Some(id) = name.strip_prefix("g-") {
-                if let (Some(l), Some(m)) = (live.get(id), ui.machine(id)) {
-                    let mc = m.cpus.max(1) as f64 / host.cpus.max(1) as f64;
-                    unsafe {
-                        if let Some(d) = w.data::<Series>("serie") {
-                            *d.as_ref().borrow_mut() = l.hist.series(n.min(120), |r| r.cpu / mc);
+
+    // 3 · the charts
+    let points = 120;
+    let ticks = |c: &Chart| {
+        let (a, b) = match n {
+            60 => ("−60 s", "−30 s"),
+            600 => ("−10 min", "−5 min"),
+            _ => ("−1 h", "−30 min"),
+        };
+        c.ticks[0].set_text(a);
+        c.ticks[1].set_text(b);
+        c.ticks[2].set_text(tr("now"));
+    };
+    // processor: share of the whole computer
+    let mut s = vec![];
+    for m in &on {
+        if let Some(l) = live.get(&m.id) {
+            s.push((machine_color(ui, &m.id), shrink(l.hist.series(n, |r| r.cpu), points), None));
+        }
+    }
+    p.cpu.value.set_text(&format!("{:.0}%", vm_cpu * 100.0));
+    p.cpu.unit.set_text(&trf("% of this computer's {n} CPUs · {w}", &[("n", host.cpus.to_string()), ("w", win.to_string())]));
+    *p.cpu.data.borrow_mut() = ChartData { series: s, scale: ["100%".into(), "50%".into(), "0%".into()] };
+    // memory: used and given, on a scale that fits the biggest
+    // (in GiB steps, so the scale reads 1 GB, 2 GB, 5 GB…)
+    let gib = 1024.0 * 1048576.0;
+    let top = nice(on.iter().map(given).fold(1.0, f64::max) * 1.05 / gib) * gib;
+    let mut s = vec![];
+    let mut reserved = 0u64;
+    for m in &on {
+        if let Some(l) = live.get(&m.id) {
+            reserved += m.memory_mb;
+            s.push((machine_color(ui, &m.id), shrink(l.hist.series(n, |r| r.rss as f64 / top), points), Some(given(m) / top)));
+        }
+    }
+    p.mem.value.set_text(&bytes_label(vm_mem));
+    p.mem.unit.set_text(&trf(
+        "in use · of {r} given ({t} in this computer) · {w}",
+        &[("r", memory_label(reserved)), ("t", bytes_label(host_total)), ("w", win.to_string())],
+    ));
+    *p.mem.data.borrow_mut() = ChartData { series: s, scale: [bytes_label(top as u64), bytes_label((top / 2.0) as u64), "0".into()] };
+    // disk and network: the busiest decides the scale
+    let rate_chart = |c: &Chart, f: &dyn Fn(&crate::perf::Rates) -> f64, what: &str| {
+        let raw: Vec<(&'static str, Vec<f64>)> =
+            on.iter().filter_map(|m| live.get(&m.id).map(|l| (machine_color(ui, &m.id), l.hist.series(n, |r| f(r))))).collect();
+        let max = nice(raw.iter().flat_map(|(_, v)| v.iter().copied()).fold(1024.0 * 1024.0, f64::max));
+        let now: f64 = on.iter().filter_map(|m| live.get(&m.id).map(|l| f(&l.hist.now()))).sum();
+        c.value.set_text(&rate_label(now));
+        c.unit.set_text(&format!("{what} · {win}"));
+        *c.data.borrow_mut() = ChartData {
+            series: raw.into_iter().map(|(t, v)| (t, shrink(v.into_iter().map(|x| x / max).collect(), points), None)).collect(),
+            scale: [rate_label(max), rate_label(max / 2.0), "0".into()],
+        };
+    };
+    rate_chart(&p.disk, &|r| r.read_per_s + r.write_per_s, tr("read + write"));
+    rate_chart(&p.net, &|r| r.net_rx_per_s.unwrap_or(0.0) + r.net_tx_per_s.unwrap_or(0.0), tr("received + sent (needs the machine's agent)"));
+    // GPU: the card the machines with 3D use
+    let with_gpu: Vec<&Machine> = on.iter().filter(|m| m.gpu != crate::model::GpuMode::Basic).collect();
+    if let (Some(first), Some(h)) = (with_gpu.first(), super::gpu_page::host()) {
+        let card = h.cards.iter().find(|c| c.render_node.is_some() && c.render_node == host.render_node).or(h.cards.first()).cloned();
+        if let Some(card) = card {
+            if !p.gpu_busy.replace(true) {
+                let p2 = p.clone();
+                let c2 = card.clone();
+                background(
+                    move || crate::gpu::load(&c2),
+                    move |v| {
+                        let mut hist = p2.gpu_hist.borrow_mut();
+                        hist.push_back(v.unwrap_or(0) as f64 / 100.0);
+                        while hist.len() > 3600 {
+                            hist.pop_front();
                         }
-                    }
-                    w.queue_draw();
-                }
+                        p2.gpu_busy.set(false);
+                    },
+                );
             }
-            x = w.next_sibling();
+            let hist = p.gpu_hist.borrow();
+            let v: Vec<f64> = hist.iter().rev().take(n).rev().copied().collect();
+            p.gpu.value.set_text(&format!("{:.0}%", v.last().copied().unwrap_or(0.0) * 100.0));
+            let names = with_gpu.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(", ");
+            p.gpu.unit.set_text(&trf(
+                "{g} · used by {m} · {w}",
+                &[
+                    ("g", card.name.split('[').nth(1).map(|s| s.trim_end_matches(']').to_string()).unwrap_or(card.name.clone())),
+                    ("m", names),
+                    ("w", win.to_string()),
+                ],
+            ));
+            *p.gpu.data.borrow_mut() = ChartData {
+                series: vec![(machine_color(ui, &first.id), shrink(v, points), None)],
+                scale: ["100%".into(), "50%".into(), "0%".into()],
+            };
         }
-        c = row.next_sibling();
+    } else {
+        if super::gpu_page::host().is_none() {
+            super::gpu_page::detect_later(|| {});
+        }
+        p.gpu.value.set_text("—");
+        p.gpu.unit.set_text(tr("no machine uses this computer's GPU (Settings › Video and GPU)"));
+        *p.gpu.data.borrow_mut() = ChartData { series: vec![], scale: ["100%".into(), "50%".into(), "0%".into()] };
     }
-    drop(live);
-    // tips: a paused machine holding memory
-    while let Some(c) = p.tips.first_child() {
-        p.tips.remove(&c);
+    for c in [&p.cpu, &p.mem, &p.gpu, &p.disk, &p.net] {
+        ticks(c);
+        for (l, t) in c.scale.iter().zip(c.data.borrow().scale.iter()) {
+            l.set_text(t);
+        }
+        c.area.queue_draw();
     }
-    if let Some(m) = on.iter().find(|m| ui.state(&m.id) == RunState::Paused) {
-        p.tips.append(&separator());
-        p.tips.append(&caps(tr("Tips")));
-        let (n, a, _) = notice(
-            "atencao",
-            &trf(
-                "{n} is paused and holds {m}. Saving its state and closing gives the memory back; it continues where it stopped.",
-                &[("n", m.name.clone()), ("m", crate::model::memory_label(m.memory_mb))],
-            ),
-            Some(tr("Save state and close")),
-        );
-        if let Some(a) = a {
+
+    // 4 · suggestions from the numbers, one click each
+    let mut tips: Vec<(String, String, Option<(String, Box<dyn Fn()>)>)> = vec![];
+    for (m, _, _, alert) in &words {
+        if *alert {
+            let more = (m.memory_mb + 4096).min(host.memory_mb.saturating_sub(2048).max(m.memory_mb));
             let (u, id) = (ui.clone(), m.id.clone());
-            a.connect_clicked(move |_| u.save_state(&id));
+            tips.push((
+                trf("Give {m} more to {n}", &[("m", memory_label(more - m.memory_mb)), ("n", m.name.clone())]),
+                tr("it has been at its memory limit · applies at the next start").to_string(),
+                Some((tr("Apply").to_string(), Box::new(move || give_memory(&u, &id, more)))),
+            ));
         }
-        p.tips.append(&n);
     }
-    let _ = Align::Start;
+    for m in &on {
+        if ui.state(&m.id) == RunState::Paused {
+            let (u, id) = (ui.clone(), m.id.clone());
+            tips.push((
+                trf("Save {n}'s state and close it", &[("n", m.name.clone())]),
+                trf("gives {m} back to this computer · it continues where it stopped", &[("m", memory_label(m.memory_mb))]),
+                Some((tr("Save and close").to_string(), Box::new(move || u.save_state(&id)))),
+            ));
+        } else if let Some(l) = live.get(&m.id) {
+            let mc = m.cpus.max(1) as f64 / host.cpus.max(1) as f64;
+            let idle = streak(&l.hist.series(3600, |r| r.cpu / mc), |x| x < 0.02);
+            if idle >= 600 {
+                let (u, id) = (ui.clone(), m.id.clone());
+                tips.push((
+                    trf("{n} has been idle for {t}", &[("n", m.name.clone()), ("t", duration(idle))]),
+                    trf("pausing it gives back its processors; its {m} stay reserved", &[("m", memory_label(m.memory_mb))]),
+                    Some((tr("Pause").to_string(), Box::new(move || u.pause(&id)))),
+                ));
+            }
+        }
+    }
+    let key = tips.iter().map(|t| t.0.clone()).collect::<Vec<_>>().join("|");
+    if *p.tips_key.borrow() != key {
+        *p.tips_key.borrow_mut() = key;
+        while let Some(c) = p.tips.first_child() {
+            p.tips.remove(&c);
+        }
+        let h = hbox(8, "");
+        h.append(&super::icons::icon("spark", "accent", 24));
+        h.append(&label(&tr("What the agent suggests").to_uppercase(), "ka-caps-acento"));
+        p.tips.append(&h);
+        if tips.is_empty() {
+            let l = para(tr("Nothing to suggest now: the machines fit this computer."), "ka-fraco");
+            l.set_margin_top(12);
+            p.tips.append(&l);
+        }
+        for (i, (t, s, act)) in tips.into_iter().enumerate() {
+            if i > 0 {
+                let sep = separator();
+                sep.set_margin_top(10);
+                p.tips.append(&sep);
+            }
+            let r = hbox(12, "");
+            r.set_margin_top(10);
+            let v = vbox(2, "");
+            v.set_hexpand(true);
+            v.append(&para(&t, "ka-texto-forte"));
+            v.append(&para(&s, "ka-fraco2"));
+            r.append(&v);
+            if let Some((lab, f)) = act {
+                let b = button(&lab, "secundario");
+                b.set_valign(Align::Center);
+                b.connect_clicked(move |_| f());
+                r.append(&b);
+            }
+            p.tips.append(&r);
+        }
+    }
+}
+
+fn find_label(w: &gtk::Widget, name: &str) -> Option<gtk::Label> {
+    if w.widget_name() == name {
+        return w.clone().downcast().ok();
+    }
+    let mut c = w.first_child();
+    while let Some(x) = c {
+        if let Some(l) = find_label(&x, name) {
+            return Some(l);
+        }
+        c = x.next_sibling();
+    }
+    None
+}
+
+/// More memory at the next start, after the person says yes.
+fn give_memory(ui: &Rc<Ui>, id: &str, mb: u64) {
+    let Some(m) = ui.machine(id) else { return };
+    let idc = id.to_string();
+    super::states::dialog(
+        ui,
+        &trf("Give {n} {m} of memory?", &[("n", m.name.clone()), ("m", memory_label(mb))]),
+        &trf(
+            "Now {a}. It applies at the next start of the machine; this computer has {t}.",
+            &[("a", memory_label(m.memory_mb)), ("t", memory_label(ui.host.borrow().memory_mb))],
+        ),
+        tr("Cancel"),
+        tr("Give it"),
+        false,
+        move |u| {
+            let host = u.host.borrow().clone();
+            match crate::settings::apply(&u.lib, &host, &idc, crate::settings::Setting::MemoryMb(mb)) {
+                Ok(_) => {
+                    *u.machines.borrow_mut() = u.lib.list();
+                    u.changed(Change::Machines);
+                    u.toast(tr("Saved: the machine gets the memory at its next start."), None);
+                }
+                Err(e) => u.toast(&e, None),
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machines_in_plain_words() {
+        let gb = 1u64 << 30;
+        let (t, _, alert) = in_words("Estúdio", RunState::Running, 0.1, 12 * gb, 12 * 1024, 600, 0);
+        assert!(alert && !t.is_empty());
+        let (_, _, alert) = in_words("Estúdio", RunState::Running, 0.1, 12 * gb, 12 * 1024, 5, 0);
+        assert!(!alert, "a moment at the limit is not an alarm");
+        let (t1, _, _) = in_words("Lab", RunState::Running, 0.7, gb, 8192, 0, 0);
+        let (t2, _, _) = in_words("Lab", RunState::Running, 0.01, gb, 8192, 0, 0);
+        assert_ne!(t1, t2, "working and calm read differently");
+        let (t3, s3, _) = in_words("Lab", RunState::Paused, 0.0, gb, 8192, 0, 0);
+        assert!(!t3.is_empty() && s3.contains("8 GB"), "{s3}");
+    }
+
+    #[test]
+    fn charts_get_tidy_scales_and_few_points() {
+        assert_eq!(nice(3.2), 5.0);
+        assert_eq!(nice(17.0), 20.0);
+        assert_eq!(nice(1000.0), 1000.0);
+        assert_eq!(shrink((0..3600).map(|x| x as f64).collect(), 120).len(), 120);
+        assert_eq!(streak(&[0.0, 1.0, 1.0, 1.0], |x| x > 0.5), 3);
+    }
 }

@@ -27,3 +27,6 @@ python3 s10_novos.py agente_sugestoes 2160 11270
 python3 s10_novos.py mcp_aprovacao 4320 11270
 python3 s10_novos.py mcp_permissoes 0 12670
 python3 s09_claro.py
+python3 s11_redesenho.py apps 2160 14070
+python3 s11_redesenho.py desempenho 4320 14070
+python3 s11_redesenho.py claro

@@ -122,7 +122,10 @@ pub fn sheet(ui: &Rc<Ui>, id: &str, parent: &gtk::Overlay) {
                 steps.append(&step(
                     "check",
                     "teal",
-                    &trf("vsock channel {c}:{p}", &[("c", it::cid(&idc).to_string()), ("p", it::port(&idc).to_string())]),
+                    &trf(
+                        "vsock channel {c}:{p}",
+                        &[("c", it::cid(&it::key(&u.lib, &idc)).to_string()), ("p", it::port(&it::key(&u.lib, &idc)).to_string())],
+                    ),
                     tr("open"),
                 ));
                 if g.waypipe {
@@ -209,7 +212,7 @@ pub fn enter(ui: &Rc<Ui>, id: &str, user: &str) {
         return;
     }
     let Some(m) = ui.machine(id) else { return };
-    let client = match it::start_client(id, &m.name) {
+    let client = match it::start_client(&ui.lib, id, &m.name) {
         Ok(c) => c,
         Err(e) => {
             ui.toast(&e, None);

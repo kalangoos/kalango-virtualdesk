@@ -592,11 +592,13 @@ fn poll(ui: &Rc<Ui>) {
         move |res| {
             u.polling.set(false);
             let cpus = u.host.borrow().cpus;
+            let mut stopped = vec![];
             {
                 let mut live = u.live.borrow_mut();
                 for p in res {
                     let l = live.entry(p.id.clone()).or_default();
                     if l.pid.is_some() && p.pid.is_none() {
+                        stopped.push(p.id.clone());
                         l.hist = perf::History::default();
                         l.since = None;
                         l.agent = false;
@@ -627,6 +629,12 @@ fn poll(ui: &Rc<Ui>) {
                         l.thumb_mtime = mt;
                         l.thumb = gdk::Texture::from_filename(&pic).ok();
                     }
+                }
+            }
+            // a dedicated GPU goes back to this computer when its machine turns off (kalangod, recorded in the timeline)
+            for id in stopped {
+                if let Some(dev) = u.machine(&id).filter(|m| m.gpu == crate::model::GpuMode::Dedicated).and_then(|m| m.gpu_device) {
+                    widgets::background(move || crate::agent::call_tool("gpu.vfio_devolver", serde_json::json!({ "endereco": dev })), |_| {});
                 }
             }
             u.changed(Change::Live);

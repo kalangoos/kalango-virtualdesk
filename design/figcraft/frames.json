@@ -27,5 +27,9 @@
  "mcp_permissoes": 225457,
  "integrado_desktop_claro": 228943,
  "agente_biblioteca_claro": 229121,
- "gpu_claro": 229380
+ "gpu_claro": 229380,
+ "apps_v2": 232099,
+ "desempenho_v2": 232713,
+ "apps_v2_claro": 233298,
+ "desempenho_v2_claro": 233638
 }

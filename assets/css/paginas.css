@@ -8,3 +8,41 @@
 .ka-linha-desempenho { padding: 12px; border-radius: 6px; border: 1px solid transparent; }
 .ka-linha-desempenho.escolhido { background: alpha(@k_accent, 0.08); border-color: alpha(@k_accent, 0.35); }
 .ka-ilustracao { background: alpha(@k_accent, 0.12); border-radius: 8px; }
+
+/* Apps das máquinas (frame 30) */
+.ka-cartao-maquina-apps { background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
+.ka-barra-maquina { border-radius: 6px 0 0 6px; min-width: 4px; }
+.ka-barra-maquina.cor-purple { background: @k_purple; }
+.ka-barra-maquina.cor-teal { background: @k_teal; }
+.ka-barra-maquina.cor-gold { background: @k_gold; }
+.ka-barra-maquina.cor-blue { background: @k_blue; }
+.ka-corpo-maquina-apps { padding: 14px 16px 16px 16px; }
+.ka-app-bloco, .ka-app-recente { background: @k_sunken; border: 1px solid transparent; border-radius: 6px; padding: 14px; }
+.ka-app-recente { background: @k_surface; border-color: @k_border; padding: 8px 12px; }
+.ka-app-bloco:hover, .ka-app-recente:hover { background: alpha(@k_accent, 0.08); }
+.ka-app-bloco.fixado { border-color: alpha(@k_accent, 0.45); }
+.ka-app-bloco.esmaecido image, .ka-app-bloco.esmaecido .ka-texto-forte { opacity: 0.5; }
+.ka-alfinete { background: @k_control; border-radius: 4px; min-width: 30px; min-height: 30px; padding: 0; }
+.ka-alfinete.ativo { background: alpha(@k_accent, 0.16); }
+.ka-nota-pausada { background: alpha(@k_gold, 0.06); border-radius: 6px; padding: 14px; }
+.ka-codigo-linha { background: @k_sunken; border-radius: 4px; padding: 6px 10px; }
+
+/* Desempenho (frame 31) */
+.ka-resumo-maquina { padding: 16px; }
+.ka-resumo-maquina.alerta { background: alpha(@k_red, 0.06); border-color: alpha(@k_red, 0.35); }
+.ka-ponto-logo { border: 2px solid @k_surface; min-width: 10px; min-height: 10px; margin: -3px; }
+.ka-grafico { padding: 16px; min-height: 220px; }
+.ka-escala { font-size: 10px; color: @k_dim; }
+.ka-trilho-parte { background: @k_control; border-radius: 4px; min-height: 14px; }
+.ka-parte { min-height: 14px; }
+.ka-parte.cor-purple { background: @k_purple; }
+.ka-parte.cor-teal { background: @k_teal; }
+.ka-parte.cor-gold { background: @k_gold; }
+.ka-parte.cor-blue { background: @k_blue; }
+.ka-parte.cor-dim { background: @k_dim; }
+.ka-parte-livre { min-height: 14px; }
+.cor-control.ka-ponto { background: @k_control; }
+.ka-caps-acento { font-size: 11px; font-weight: 600; letter-spacing: 1px; color: @k_accent_text; }
+.ka-sugestoes-agente { padding: 16px; }
+.ka-cartao-parte { padding: 16px; }
+.ka-cartao-maquina-apps { padding: 0; }

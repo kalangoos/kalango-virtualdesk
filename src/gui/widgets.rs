@@ -330,47 +330,6 @@ pub fn usage_bar(frac: f64, token: &str) -> gtk::ProgressBar {
     p
 }
 
-/// A small chart of a series (0..1), drawn in a token colour, with a soft area under it.
-pub fn sparkline(height: i32, token: &'static str, area: bool) -> (gtk::DrawingArea, std::rc::Rc<std::cell::RefCell<Vec<f64>>>) {
-    let data = std::rc::Rc::new(std::cell::RefCell::new(Vec::<f64>::new()));
-    let da = gtk::DrawingArea::new();
-    da.set_content_height(height);
-    da.set_hexpand(true);
-    let d = data.clone();
-    da.set_draw_func(move |_, cr, w, h| {
-        let v = d.borrow();
-        if v.len() < 2 {
-            return;
-        }
-        let (w, h) = (w as f64, h as f64 - 2.0);
-        let pt = |i: usize, y: f64| (w * i as f64 / (v.len() - 1) as f64, 1.0 + h * (1.0 - y.clamp(0.0, 1.0)));
-        if area {
-            cr.move_to(0.0, h + 1.0);
-            for (i, y) in v.iter().enumerate() {
-                let (x, y) = pt(i, *y);
-                cr.line_to(x, y);
-            }
-            cr.line_to(w, h + 1.0);
-            cr.close_path();
-            theme::source(cr, token, 0.14);
-            let _ = cr.fill();
-        }
-        for (i, y) in v.iter().enumerate() {
-            let (x, y) = pt(i, *y);
-            if i == 0 {
-                cr.move_to(x, y);
-            } else {
-                cr.line_to(x, y);
-            }
-        }
-        theme::source(cr, token, 1.0);
-        cr.set_line_width(1.5);
-        cr.set_line_join(gtk::cairo::LineJoin::Round);
-        let _ = cr.stroke();
-    });
-    (da, data)
-}
-
 /// Wraps a widget in the springs' animator.
 pub fn animated(w: &impl IsA<gtk::Widget>) -> mov::Animavel {
     mov::Animavel::new(w)
@@ -457,4 +416,16 @@ pub fn machine_system(m: &crate::model::Machine) -> String {
         }
     }
     m.os.clone()
+}
+
+/// The colour of a machine, the same on every screen: by the order the machines were created (purple, teal, gold,
+/// blue — distinct in the dark and the light theme; red stays for alerts).
+pub const MACHINE_COLORS: [&str; 4] = ["purple", "teal", "gold", "blue"];
+
+pub fn machine_color(ui: &super::Ui, id: &str) -> &'static str {
+    let ms = ui.machines.borrow();
+    let mut order: Vec<(u64, &str)> = ms.iter().map(|m| (m.created, m.id.as_str())).collect();
+    order.sort();
+    let i = order.iter().position(|(_, x)| *x == id).unwrap_or(0);
+    MACHINE_COLORS[i % MACHINE_COLORS.len()]
 }

@@ -356,7 +356,7 @@ pub fn settings(dir: &Path, iso: &Path) -> Result<(), String> {
 }
 
 /// Logs in on the live Alpine, starts the network and the guest agent (the live image forgets them at each boot).
-fn alpine_agent(lib: &Library, id: &str) -> Result<(), String> {
+pub fn alpine_agent(lib: &Library, id: &str) -> Result<(), String> {
     let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
     wait_screen(&s, Duration::from_secs(60))?;
     std::thread::sleep(Duration::from_secs(22));
@@ -529,7 +529,10 @@ pub fn integrated(dir: &Path, iso: &Path) -> Result<(), String> {
     let run = || -> Result<(), String> {
         step("start", qemu::start_or_resume(&lib, &m, &host).map(|n| n.join("; ")))?;
         step("guest agent", alpine_agent(&lib, &id).map(|_| String::new()))?;
-        step("vsock plugged", it::ensure_vsock(&lib, &id).map(|_| format!("cid {} port {}", it::cid(&id), it::port(&id))))?;
+        step(
+            "vsock plugged",
+            it::ensure_vsock(&lib, &id).map(|_| format!("cid {} port {}", it::cid(&it::key(&lib, &id)), it::port(&it::key(&lib, &id)))),
+        )?;
         let g = it::guest_side(&lib, &id)?;
         step("guest check", Ok(format!("{g:?}")))?;
         if !g.waypipe {
@@ -538,7 +541,7 @@ pub fn integrated(dir: &Path, iso: &Path) -> Result<(), String> {
         }
         let g = it::guest_side(&lib, &id)?;
         step("guest ready", if g.waypipe && g.vsock { Ok(format!("user {}", g.user)) } else { Err(format!("{g:?}")) })?;
-        let client = it::start_client(&id, "Integrado")?;
+        let client = it::start_client(&lib, &id, "Integrado")?;
         std::thread::sleep(Duration::from_millis(500));
         step("program opened", it::open_program(&lib, &id, &g.user, "foot").map(|_| String::new()))?;
         let niri = std::env::var("KALANGO_NIRI").unwrap_or_else(|_| "niri".into());

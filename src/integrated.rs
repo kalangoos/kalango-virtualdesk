@@ -16,7 +16,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-/// The machine's address on the vsock (3 and up; 0–2 are reserved), stable for each machine.
+/// The key of a machine for the vsock: its run folder, which is unique per library and machine (two libraries can
+/// both have a machine called "oficina", and a vsock address taken by one makes the other fail to start).
+pub fn key(lib: &Library, id: &str) -> String {
+    lib.run_dir(id).display().to_string()
+}
+
+/// The machine's address on the vsock (3 and up; 0–2 are reserved), stable for each machine (`key`).
 pub fn cid(id: &str) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for b in id.bytes() {
@@ -159,7 +165,8 @@ impl Drop for Client {
     }
 }
 
-pub fn start_client(id: &str, machine_name: &str) -> Result<Client, String> {
+pub fn start_client(lib: &Library, id: &str, machine_name: &str) -> Result<Client, String> {
+    let id = &key(lib, id);
     let wp = host_waypipe().ok_or_else(|| tr("waypipe is not installed on this computer.").to_string())?;
     let child = Command::new(wp)
         .args(["-c", "none", "--vsock", "-s", &port(id).to_string(), "--title-prefix", &format!("{machine_name} · "), "client"])
@@ -201,7 +208,7 @@ pub fn desktop_exec(lib: &Library, id: &str, app: &str) -> Result<String, String
 /// Opens one program of the machine as a window here (the client must be listening).
 pub fn open_program(lib: &Library, id: &str, user: &str, exec: &str) -> Result<(), String> {
     let mut g = crate::qmp::GuestAgent::connect(&qemu::run_paths(lib, id).qga, Duration::from_secs(5))?;
-    let (code, out, err) = g.run("/bin/sh", &["-c", &guest_command(id, user, exec)], Duration::from_secs(20))?;
+    let (code, out, err) = g.run("/bin/sh", &["-c", &guest_command(&key(lib, id), user, exec)], Duration::from_secs(20))?;
     if code == 0 {
         Ok(())
     } else {

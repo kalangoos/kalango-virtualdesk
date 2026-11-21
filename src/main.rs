@@ -34,6 +34,18 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
+    // test helper: logs in on a live Alpine machine of the library and starts its guest agent (and the network)
+    if args.get(1).map(String::as_str) == Some("--preparar-alpine") {
+        let Some(id) = args.get(2) else { return std::process::ExitCode::FAILURE };
+        let lib = library::Library::open_default();
+        return match selftest::alpine_agent(&lib, id) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if args.get(1).map(String::as_str) == Some("--testar-gpu") {
         let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
             eprintln!("uso: kalango-virtualdesk --testar-gpu <pasta> <imagem.iso>");

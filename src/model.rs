@@ -98,13 +98,19 @@ pub struct Snapshot {
     pub description: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct GuestApp {
     /// The .desktop file name inside the guest, without the extension.
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub pinned: bool,
+    /// the Icon= of its .desktop (a theme name or a path inside the guest)
+    #[serde(default)]
+    pub icon: String,
+    /// when it was last opened from here (seconds since 1970)
+    #[serde(default)]
+    pub last_used: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -25,7 +25,8 @@ const LIST_APPS: &str = r#"for d in /usr/share/applications /usr/local/share/app
     p=$(grep -m1 '^Name\[pt_BR\]=' "$f" | cut -d= -f2-)
     [ -n "$p" ] && n="$p"
     b=$(basename "$f" .desktop)
-    printf '%s\t%s\n' "$b" "$n"
+    i=$(grep -m1 '^Icon=' "$f" | cut -d= -f2-)
+    printf '%s\t%s\t%s\n' "$b" "$n" "$i"
   done
 done"#;
 
@@ -33,9 +34,9 @@ pub fn parse_apps(out: &str) -> Vec<GuestApp> {
     let mut v: Vec<GuestApp> = out
         .lines()
         .filter_map(|l| {
-            let (id, name) = l.split_once('\t')?;
-            let (id, name) = (id.trim(), name.trim());
-            (!id.is_empty() && !name.is_empty()).then(|| GuestApp { id: id.into(), name: name.into(), pinned: false })
+            let mut f = l.split('\t');
+            let (id, name, icon) = (f.next()?.trim(), f.next()?.trim(), f.next().unwrap_or("").trim());
+            (!id.is_empty() && !name.is_empty()).then(|| GuestApp { id: id.into(), name: name.into(), icon: icon.into(), ..Default::default() })
         })
         .collect();
     v.sort_by_key(|a| a.name.to_lowercase());
@@ -128,5 +129,85 @@ mod tests {
         let s = launch_script("evil; rm -rf /");
         assert!(s.contains("gtk-launch evilrm-rf"));
         assert!(!s.contains("rm -rf /"));
+    }
+}
+
+/// Where an app's icon may be inside the guest, best first (pure, tested): an absolute path as is; a theme name in
+/// hicolor and the common themes at the sizes that read well at 48 px, then scalable, then pixmaps.
+pub fn icon_candidates(icon: &str) -> Vec<String> {
+    let safe: String = icon.chars().filter(|c| c.is_ascii_alphanumeric() || "._-+/".contains(*c)).collect();
+    if safe.is_empty() || safe.contains("..") {
+        return vec![];
+    }
+    if safe.starts_with('/') {
+        return vec![safe];
+    }
+    let mut v = vec![];
+    for theme in ["hicolor", "Adwaita", "Yaru", "breeze", "Papirus"] {
+        for size in ["128x128", "96x96", "64x64", "256x256", "48x48"] {
+            v.push(format!("/usr/share/icons/{theme}/{size}/apps/{safe}.png"));
+        }
+        v.push(format!("/usr/share/icons/{theme}/scalable/apps/{safe}.svg"));
+    }
+    v.push(format!("/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps/{safe}.png"));
+    v.push(format!("/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps/{safe}.svg"));
+    v.push(format!("/usr/share/pixmaps/{safe}.png"));
+    v.push(format!("/usr/share/pixmaps/{safe}.svg"));
+    v
+}
+
+/// Copies an app's icon out of the guest into `dir` (once; the copy stays for when the machine is off). Returns the
+/// file here, PNG or SVG.
+pub fn fetch_icon(lib: &Library, id: &str, app: &GuestApp, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for ext in ["png", "svg"] {
+        let p = dir.join(format!("{}.{ext}", app.id));
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let cands = icon_candidates(&app.icon);
+    if cands.is_empty() {
+        return None;
+    }
+    let mut g = agent(lib, id, Duration::from_secs(5)).ok()?;
+    let script = format!(
+        "for f in {}; do [ -f \"$f\" ] && {{ echo \"$f\"; exit; }}; done",
+        cands.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(" ")
+    );
+    let (_, found, _) = g.run("/bin/sh", &["-c", &script], Duration::from_secs(10)).ok()?;
+    let found = found.trim();
+    if found.is_empty() {
+        return None;
+    }
+    let h = g.execute("guest-file-open", Some(serde_json::json!({ "path": found, "mode": "r" }))).ok()?;
+    let mut data = vec![];
+    loop {
+        let r = g.execute("guest-file-read", Some(serde_json::json!({ "handle": h, "count": 1 << 18 }))).ok()?;
+        data.extend(crate::qmp::b64_decode(r["buf-b64"].as_str().unwrap_or("")));
+        if r["eof"].as_bool().unwrap_or(true) || data.len() > 2 << 20 {
+            break;
+        }
+    }
+    let _ = g.execute("guest-file-close", Some(serde_json::json!({ "handle": h })));
+    let ext = if found.ends_with(".svg") { "svg" } else { "png" };
+    std::fs::create_dir_all(dir).ok()?;
+    let p = dir.join(format!("{}.{ext}", app.id));
+    std::fs::write(&p, data).ok()?;
+    Some(p)
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn icons_are_looked_for_safely() {
+        assert_eq!(icon_candidates("/usr/share/foo.png"), vec!["/usr/share/foo.png"]);
+        let c = icon_candidates("org.gnome.TextEditor");
+        assert_eq!(c[0], "/usr/share/icons/hicolor/128x128/apps/org.gnome.TextEditor.png");
+        assert!(c.iter().any(|p| p.ends_with("scalable/apps/org.gnome.TextEditor.svg")));
+        assert!(icon_candidates("a'; rm -rf /").iter().all(|p| !p.contains('\'') && !p.contains(' ')));
+        assert!(icon_candidates("../../etc/shadow").is_empty());
+        assert!(icon_candidates("").is_empty());
     }
 }

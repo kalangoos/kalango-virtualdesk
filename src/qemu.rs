@@ -142,7 +142,7 @@ pub fn command_line(
     // the vsock for the integrated mode (programs of the machine as windows here). Present from the start: q35's
     // root bus cannot take it later
     if host.vsock {
-        push(&["-device", &format!("vhost-vsock-pci,guest-cid={},id=vsock0", crate::integrated::cid(&m.id))]);
+        push(&["-device", &format!("vhost-vsock-pci,guest-cid={},id=vsock0", crate::integrated::cid(&crate::integrated::key(lib, &m.id)))]);
     }
     // guest channels: the agent and the clipboard
     push(&["-device", "virtio-serial-pci,id=vser"]);
@@ -760,7 +760,10 @@ mod tests {
         g.gpu = crate::model::GpuMode::Shared3d;
         let b = args(&g, &host());
         assert!(b.contains("-device virtio-vga-gl -display egl-headless,rendernode=/dev/dri/renderD128 -vnc unix:"), "{b}");
-        assert!(a.contains(&format!("vhost-vsock-pci,guest-cid={},id=vsock0", crate::integrated::cid("lab"))));
+        assert!(a.contains(&format!(
+            "vhost-vsock-pci,guest-cid={},id=vsock0",
+            crate::integrated::cid(&crate::integrated::key(&Library { root: "/lib".into() }, "lab"))
+        )));
         assert!(a.contains("qemu-vdagent,id=vdagent0,clipboard=on") && a.contains("name=com.redhat.spice.0,id=vdport0"));
         assert!(a.contains("mount_tag=raiz,security_model=none,id=fs0,readonly=on"));
         assert!(a.contains("-audiodev pa,id=snd0") && a.contains("hda-output"));
