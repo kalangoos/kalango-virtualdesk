@@ -184,6 +184,11 @@ pub fn run(ui: &Rc<Ui>, file: PathBuf) {
                 // types a request into the agent's open panel and sends it
                 "escrever-agente" => {
                     fn find_entry(w: &gtk::Widget, inside: bool) -> Option<gtk::Entry> {
+                        // a finished panel hides its field (one request per panel): a hidden one does not count, so
+                        // the next request goes through "Buscar ou pedir" and opens a new panel, as a person's would
+                        if !w.is_visible() {
+                            return None;
+                        }
                         let inside = inside || w.has_css_class("ka-painel-agente");
                         if inside {
                             if let Some(e) = w.downcast_ref::<gtk::Entry>() {

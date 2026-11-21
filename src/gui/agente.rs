@@ -559,7 +559,7 @@ fn finish(ui: &Rc<Ui>, p: &Rc<Panel>) {
     if steps > 0 {
         res.when = crate::model::now();
         if res.detail.is_empty() {
-            res.detail = trf("{n} steps", &[("n", steps.to_string())]);
+            res.detail = if steps == 1 { tr("1 step").to_string() } else { trf("{n} steps", &[("n", steps.to_string())]) };
         }
         ui.agent_results.borrow_mut().insert(0, res);
         save_results(ui);

@@ -416,6 +416,8 @@ fn update(ui: &Rc<Ui>, p: &Rc<Page>) {
     };
     p.sub.set_text(&if on.is_empty() {
         tr("No machine running").to_string()
+    } else if on.len() == 1 {
+        tr("1 machine on · measured every second, straight from its process").to_string()
     } else {
         trf("{n} machines on · measured every second, straight from each one's process", &[("n", on.len().to_string())])
     });

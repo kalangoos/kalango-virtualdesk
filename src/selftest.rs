@@ -76,11 +76,13 @@ fn steps(dir: &Path, iso: &Path) -> Result<(), String> {
     m.shared.push(crate::model::SharedFolder { path: dir.display().to_string(), tag: "teste".into(), read_only: true });
     let mut m = lib.create(m)?;
     step("create", Ok(format!("{} in {}", m.id, lib.dir(&m.id).display())))?;
-    step("start", qemu::start_or_resume(&lib, &m, &host).map(|n| n.join("; ")))?;
+    // the times are part of the result: how long until QEMU runs, and until the machine shows something
+    let t0 = Instant::now();
+    step("start", qemu::start_or_resume(&lib, &m, &host).map(|n| format!("{} ms {}", t0.elapsed().as_millis(), n.join("; "))))?;
     let paths = qemu::run_paths(&lib, &m.id);
     step("running", qemu::running_pid(&lib, &m.id).map(|p| format!("pid {p}")).ok_or("no process".into()))?;
     let s = vnc::connect(&paths.vnc)?;
-    step("vnc", wait_screen(&s, Duration::from_secs(60)))?;
+    step("vnc", wait_screen(&s, Duration::from_secs(60)).map(|w| format!("{w} · {} ms after start", t0.elapsed().as_millis())))?;
     // boot to the login prompt, log in as root (Alpine's live image has no password) and type something
     std::thread::sleep(Duration::from_secs(25));
     let type_text = |t: &str| {
