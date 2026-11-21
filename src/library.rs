@@ -16,9 +16,14 @@ pub const TRUSTED_DIRS: &[&str] = &["/usr/bin", "/usr/libexec/kalango", "/usr/lo
 
 /// A program in the trusted folders that is root's and only root may change (nor its folder).
 pub fn trusted(name: &str) -> Option<PathBuf> {
+    trusted_in(TRUSTED_DIRS, name)
+}
+
+/// As `trusted`, in these folders.
+pub fn trusted_in(dirs: &[&str], name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let safe = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
-    TRUSTED_DIRS.iter().map(|d| Path::new(d).join(name)).find(|p| p.is_file() && safe(p) && p.parent().is_some_and(safe))
+    dirs.iter().map(|d| Path::new(d).join(name)).find(|p| p.is_file() && safe(p) && p.parent().is_some_and(safe))
 }
 
 /// The QEMU that runs the machines (where it would be when it is missing, for the error).
@@ -58,31 +63,20 @@ impl Library {
 
     /// Where the machine's sockets and pid file go while it runs.
     pub fn run_dir(&self, id: &str) -> PathBuf {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("kalango-{}", unsafe { libc::getuid() })));
-        self.run_dir_in(&base, id)
+        self.run_dir_in(&runtime_base(), id)
     }
 
     /// `run_dir` under `base`. A socket path has to fit in 108 bytes: when `base` and the id make it longer, the
-    /// machine's folder is named by a hash of its id instead (still one folder per machine).
+    /// machine's folder is named by a hash of its id instead (still one folder per machine). Deeper than that, `start`
+    /// refuses (`check_run_dir`).
     pub fn run_dir_in(&self, base: &Path, id: &str) -> PathBuf {
         let lib = base.join("kalango-virtualdesk").join(format!("{:08x}", hash(&self.root.to_string_lossy())));
-        let fits = |p: &Path| p.join("qmp.sock").as_os_str().len() < 100;
         let full = lib.join(id);
-        if fits(&full) {
-            return full;
+        if full.join("qmp.sock").as_os_str().len() < 100 {
+            full
+        } else {
+            lib.join(format!("{:08x}", hash(id)))
         }
-        let short = lib.join(format!("{:08x}", hash(id)));
-        if fits(&short) {
-            return short;
-        }
-        // a runtime folder too deep for any socket: a folder of this user's in /tmp (`start` makes it 0700 and checks
-        // it is this user's before using it)
-        std::env::temp_dir()
-            .join(format!("kvd-{}", unsafe { libc::getuid() }))
-            .join(format!("{:08x}", hash(&self.root.to_string_lossy())))
-            .join(format!("{:08x}", hash(id)))
     }
 
     /// Every machine, newest use first.
@@ -391,6 +385,26 @@ impl Host {
     }
 }
 
+/// The person's runtime folder: `$XDG_RUNTIME_DIR`, else `/run/user/UID` (never a folder in /tmp, which anyone could
+/// have made first).
+pub fn runtime_base() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })))
+}
+
+/// Whether a machine's runtime folder can be used: its runtime base is this user's own and closed to others, and its
+/// sockets' paths fit.
+pub fn check_run_dir(base: &Path, dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    if md.uid() != unsafe { libc::getuid() } || md.mode() & 0o077 != 0 {
+        return Err(trf("{p} is not this user's own folder.", &[("p", base.display().to_string())]));
+    }
+    if dir.join("qmp.sock").as_os_str().len() >= 108 {
+        return Err(trf("The runtime folder {p} is too deep for the machine's sockets.", &[("p", base.display().to_string())]));
+    }
+    Ok(())
+}
+
 pub fn free_space(p: &Path) -> u64 {
     use std::ffi::CString;
     let Ok(c) = CString::new(p.as_os_str().as_encoded_bytes()) else { return 0 };
@@ -459,11 +473,41 @@ mod tests {
         let b = Library { root: "/b".into() }.run_dir("maquina-com-um-nome-bem-comprido-mesmo");
         assert_ne!(a, b);
         assert!(a.join("qmp.sock").as_os_str().len() < 108);
-        // a long runtime folder (a test's, a deep home): still short enough, and still one folder per machine
-        let long = PathBuf::from(format!("/tmp/{}", "pasta-de-execucao-bem-comprida/".repeat(2)));
+        // a long runtime folder: the machine's folder named by a hash, still one per machine
+        let long = PathBuf::from(format!("/run/{}", "pasta-de-execucao/".repeat(2)));
         let l = Library { root: "/a".into() };
         let (x, y) = (l.run_dir_in(&long, "maquina-com-um-nome-bem-comprido-mesmo"), l.run_dir_in(&long, "outra-maquina-com-nome-comprido"));
         assert!(x.join("qmp.sock").as_os_str().len() < 108, "{}", x.display());
         assert_ne!(x, y);
+    }
+
+    #[test]
+    fn programs_come_only_from_root_s_folders() {
+        // a program of this user's (as a QEMU in a folder of theirs would be) is not trusted, even listed first
+        let d = std::env::temp_dir().join(format!("kvd-trust-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("sh"), "#!/bin/sh\n").unwrap();
+        let dir = d.display().to_string();
+        assert_eq!(trusted_in(&[&dir], "sh"), None);
+        // the system's own, root's and closed to others, is
+        assert_eq!(trusted_in(&[&dir, "/usr/bin"], "sh"), Some(PathBuf::from("/usr/bin/sh")));
+        assert_eq!(trusted_in(&["/usr/bin"], "nao-existe-kvd"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_runtime_folder_must_be_this_user_s_and_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        // root's folder is not this user's (the tests do not run as root)
+        assert!(check_run_dir(Path::new("/"), Path::new("/x")).is_err());
+        let d = std::env::temp_dir().join(format!("kvd-base-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_run_dir(&d, &d.join("m")).is_err(), "open to others");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check_run_dir(&d, &d.join("m")).is_ok());
+        let deep = d.join("x".repeat(120));
+        assert!(check_run_dir(&d, &deep).is_err(), "too deep for a socket");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

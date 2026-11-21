@@ -619,8 +619,7 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
         return Err(tr("The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.").into());
     }
     // a copy never takes the id or the name of another machine: a tool that names it would then mean that one
-    let all = lib.list();
-    if all.iter().any(|x| x.id.eq_ignore_ascii_case(&name) || x.name.eq_ignore_ascii_case(&name) || x.id == crate::model::slug(&name)) {
+    if name_taken(&lib.list(), &name) {
         return Err(trf("there is already a machine called “{n}”", &[("n", name.clone())]));
     }
     let mut m = lib.clone_machine(&src, &name)?;
@@ -658,6 +657,11 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
     })
 }
 
+/// Whether a new copy's name would be another machine's id or name (a tool naming it would then mean that one).
+pub fn name_taken(all: &[Machine], name: &str) -> bool {
+    all.iter().any(|x| x.id.eq_ignore_ascii_case(name) || x.name.eq_ignore_ascii_case(name) || x.id == crate::model::slug(name))
+}
+
 /// What a sandbox copy keeps of its template: nothing of the person's and nothing of this computer's hardware — no
 /// shared folder, no USB device of this computer, no microphone, no clipboard shared with this computer, no GPU of
 /// this computer (passthrough, a slice of one, or virgl drawn by it) — and the network asked for (forwarded ports
@@ -665,6 +669,8 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
 /// template's card was virgl, or its sound card had the microphone: the copy has other devices).
 pub fn make_sandbox(m: &mut Machine, template: &str, network: NetworkMode) -> bool {
     m.sandbox_of = Some(template.to_string());
+    // a copy is never a template (copies of it would be copies of an agent's work)
+    m.template = false;
     m.shared.clear();
     m.usb.clear();
     // the sound card with a microphone (hda-duplex) is another device than without (hda-output): its memory would
@@ -1034,6 +1040,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_copy_never_takes_another_machine_s_name() {
+        let mut a = Machine::new("alpine-de-testes", "Alpine de testes");
+        a.name = "Alpine de testes".into();
+        let b = Machine::new("outra", "modelo-alpine");
+        let all = [a, b];
+        assert!(name_taken(&all, "alpine-de-testes"), "an id");
+        assert!(name_taken(&all, "ALPINE DE TESTES"), "a name, any case");
+        assert!(name_taken(&all, "modelo-alpine"), "another's name");
+        assert!(name_taken(&all, "Alpine de Testes!"), "whose id would be an existing one");
+        assert!(!name_taken(&all, "sandbox-1234"));
+    }
+
+    #[test]
     fn the_list_summary_says_one_machine() {
         assert_eq!(machines_label(1), "1 machine");
         assert_eq!(machines_label(2), "2 machines");
@@ -1066,6 +1085,7 @@ mod tests {
         m.clipboard = true;
         m.gpu = GpuMode::Dedicated;
         m.gpu_device = Some("0000:0c:00.0".into());
+        m.template = true;
         let mut c = m.clone();
         // with the microphone, the template's memory does not fit the copy's devices: it boots from the disk
         assert!(!make_sandbox(&mut c, "modelo", NetworkMode::InternetOnly));
@@ -1073,6 +1093,7 @@ mod tests {
         quiet.microphone = false;
         assert!(make_sandbox(&mut quiet, "modelo", NetworkMode::InternetOnly), "no virgl, no microphone: memory loads");
         assert_eq!(c.sandbox_of.as_deref(), Some("modelo"));
+        assert!(!c.template, "a copy of a template is not a template");
         assert!(c.shared.is_empty() && c.usb.is_empty() && c.forwards.is_empty());
         assert!(!c.microphone && !c.clipboard);
         assert_eq!((c.gpu, c.gpu_device.clone()), (GpuMode::Basic, None));

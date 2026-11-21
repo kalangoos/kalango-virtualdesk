@@ -11,12 +11,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Why an agent may not start this machine now (None: it may): the caller is an agent (kalangod sets
-/// `KALANGO_CHAMADOR`) and the network this computer is on is one the person keeps the agents off (kalangod passes
-/// its name in `KALANGO_REDE_SEM_AGENTES`) — unless the machine has no network.
-pub fn agent_blocked(m: &Machine, caller: &str, blocked: &str) -> Option<String> {
-    (!caller.is_empty() && !blocked.is_empty() && m.network != NetworkMode::None)
+/// Why an agent may not start this machine now (None: it may): it is for an agent (kalangod started this program) and
+/// the network this computer is on is one the person keeps the agents off — unless the machine has no network.
+pub fn agent_blocked(m: &Machine, for_agent: bool, blocked: &str) -> Option<String> {
+    (for_agent && !blocked.is_empty() && m.network != NetworkMode::None)
         .then(|| trf("Agents may not use the network “{rede}” (Settings › Network), and this machine would go out through it.", &[("rede", blocked.to_string())]))
+}
+
+/// The variables that would decide what code QEMU loads (the dynamic loader's, glib's and iconv's modules): none of
+/// this program's goes along.
+pub fn loader_vars(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    keys.filter(|k| {
+        let s = k.to_string_lossy();
+        s.starts_with("LD_") || matches!(s.as_ref(), "GCONV_PATH" | "GIO_EXTRA_MODULES" | "GIO_MODULE_DIR" | "GST_PLUGIN_PATH" | "LIBGL_DRIVERS_PATH")
+    })
+    .collect()
+}
+
+/// Whether process `pid` runs exactly this program.
+pub fn same_exe(pid: i32, program: &Path) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().zip(std::fs::canonicalize(program).ok()).is_some_and(|(a, b)| a == b)
 }
 
 /// The first file of code mapped in a process (`/proc/PID/maps`) that is not in the system's folders nor one of
@@ -206,8 +220,9 @@ pub fn command_line(
             ]);
         }
     }
-    // sound
-    if m.sound && audio != "none" {
+    // sound: the same sound card whether or not this computer has an audio server now (QEMU's "none" backend then),
+    // so a snapshot with memory taken on one start loads on another
+    if m.sound {
         push(&[
             "-audiodev",
             &format!("{audio},id=snd0"),
@@ -309,23 +324,18 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     }
     // the one place every start goes through (turning on, continuing a saved state, a snapshot with memory, a command
     // that starts it): an agent never starts a machine with network on a network the person keeps the agents off
-    if let Some(why) = agent_blocked(m, &std::env::var("KALANGO_CHAMADOR").unwrap_or_default(), &std::env::var("KALANGO_REDE_SEM_AGENTES").unwrap_or_default()) {
-        return Err(why);
+    // (who calls is told by the kernel — this program's parent is kalangod — not by a variable; and the network kalangod
+    // keeps the agents off, by kalangod)
+    if crate::caller::started_by_kalangod() {
+        if let Some(why) = agent_blocked(m, true, &crate::caller::blocked_network().unwrap_or_default()) {
+            return Err(why);
+        }
     }
     let paths = run_paths(lib, &m.id);
+    crate::library::check_run_dir(&crate::library::runtime_base(), &paths.dir)?;
     std::fs::create_dir_all(&paths.dir).map_err(|e| e.to_string())?;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let _ = std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o700));
-    // the folder in /tmp used when the runtime folder is too deep: this user's own, closed to others (someone else
-    // could have made it first)
-    let tmp_own = std::env::temp_dir().join(format!("kvd-{}", unsafe { libc::getuid() }));
-    if paths.dir.starts_with(&tmp_own) {
-        let _ = std::fs::set_permissions(&tmp_own, std::fs::Permissions::from_mode(0o700));
-        let ok = std::fs::metadata(&tmp_own).is_ok_and(|md| md.uid() == unsafe { libc::getuid() } && md.mode() & 0o077 == 0);
-        if !ok {
-            return Err(trf("{p} is not this user's own folder.", &[("p", tmp_own.display().to_string())]));
-        }
-    }
     for s in [&paths.qmp, &paths.vnc, &paths.qga, &paths.pid] {
         let _ = std::fs::remove_file(s);
     }
@@ -385,10 +395,8 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     cmd.args(&args);
     // nothing of this program's environment decides what code QEMU loads: no LD_* variable goes along (the guard's
     // LD_PRELOAD is set below, by us)
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("LD_") || k == "GCONV_PATH" || k == "GIO_EXTRA_MODULES" {
-            cmd.env_remove(&k);
-        }
+    for k in loader_vars(std::env::vars_os().map(|(k, _)| k)) {
+        cmd.env_remove(&k);
     }
     // "internet only": the guard (built into this program) is written into the machine's runtime folder, checked byte
     // for byte, and goes into QEMU — or the machine does not start (never a silently open network)
@@ -404,6 +412,11 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
         _ => None,
     };
+    // a sandbox copy's QEMU carries a mark kalangod finds in /proc, wherever its sockets are (to turn it off when this
+    // computer joins a network kept off the agents)
+    if m.sandbox_of.is_some() {
+        cmd.env("KALANGO_VD_COPIA", "1");
+    }
     let out = cmd.output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
     // what the machine started with: settings changed later apply at the next start (see settings::pending)
     let _ = std::fs::write(paths.dir.join("started.json"), serde_json::to_vec(m).unwrap_or_default());
@@ -428,7 +441,7 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     }
     // the process is the QEMU we started, and runs only the system's code (and the guard): no other library slipped in
     if let Some(pid) = pid {
-        let exe_ok = std::fs::read_link(format!("/proc/{pid}/exe")).ok().zip(std::fs::canonicalize(&qemu_path).ok()).is_some_and(|(a, b)| a == b);
+        let exe_ok = same_exe(pid, &qemu_path);
         let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
         let extra: Vec<PathBuf> = guard.iter().map(|g| g.0.clone()).collect();
         let foreign = foreign_code(&maps, &extra);
@@ -502,15 +515,20 @@ pub fn reset(lib: &Library, id: &str) -> Result<(), String> {
 /// Turns the machine off at once (like pulling the plug), and waits for the process to go.
 pub fn kill(lib: &Library, id: &str) -> Result<(), String> {
     let pid = running_pid(lib, id);
-    let r = qmp(lib, id).and_then(|mut q| q.execute("quit", None).map(|_| ()));
+    // a QEMU that hangs (its monitor does not answer) must not hang this: two seconds for QMP
+    let r = Qmp::connect_within(&run_paths(lib, id).qmp, Duration::from_secs(2)).and_then(|mut q| q.execute("quit", None).map(|_| ()));
     if let Some(pid) = pid {
-        for i in 0..100 {
+        for i in 0..160 {
             if !Path::new(&format!("/proc/{pid}")).exists() {
                 break;
             }
+            // QMP did not get through: end it the hard way (only this exact pid, checked above); a QEMU stuck in its
+            // main loop ignores SIGTERM, so SIGKILL after that
             if i == 60 {
-                // QMP did not get through: end it the hard way (only this exact pid, checked above)
                 unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            if i == 120 {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -699,7 +717,7 @@ pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, Stri
     }
     if is_running(lib, &m.id) {
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(600));
+        q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
         let job = format!("save-{tag}");
         let off = vdagent_off(&mut q, m);
         let r = q
@@ -727,7 +745,7 @@ pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_me
             start(lib, m, host, StartOptions { paused: true })?;
         }
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(600));
+        q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
         let job = format!("load-{tag}");
         let off = vdagent_off(&mut q, m);
         let r = q
@@ -760,7 +778,7 @@ pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_me
 pub fn snapshot_delete(lib: &Library, m: &Machine, tag: &str) -> Result<(), String> {
     if is_running(lib, &m.id) {
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(600));
+        q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
         let job = format!("del-{tag}");
         q.execute("snapshot-delete", Some(json!({ "job-id": job, "tag": tag, "devices": disk_nodes(m) })))?;
         q.wait_job(&job, Duration::from_secs(600))
@@ -791,7 +809,7 @@ fn img_snapshot(disk: &Path, op: &str, tag: &str) -> Result<(), String> {
 /// back where it was.
 pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(Duration::from_secs(600));
+    q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
     let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-saved", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
     let _ = q.wait_job("del-saved", Duration::from_secs(60));
     let off = vdagent_off(&mut q, m);
@@ -816,7 +834,7 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
     }
     let n = start(lib, m, host, StartOptions { paused: true })?;
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(Duration::from_secs(600));
+    q.set_timeout(Duration::from_secs(60)); // each answer; the job itself is polled (wait_job)
     let off = vdagent_off(&mut q, m);
     let loaded = q
         .execute("snapshot-load", Some(json!({ "job-id": "load-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
@@ -899,6 +917,10 @@ mod tests {
         assert!(a.contains("qemu-vdagent,id=vdagent0,clipboard=on") && a.contains("name=com.redhat.spice.0,id=vdport0"));
         assert!(a.contains("mount_tag=raiz,security_model=none,id=fs0,readonly=on"));
         assert!(a.contains("-audiodev pa,id=snd0") && a.contains("hda-output"));
+        // no audio server here now: the same card, with QEMU's silent backend
+        let lib = Library { root: "/lib".into() };
+        let silent = command_line(&m, &lib, &host(), &run_paths(&lib, &m.id), StartOptions::default(), &[], "none").join(" ");
+        assert!(silent.contains("-audiodev none,id=snd0") && silent.contains("hda-output"), "{silent}");
         assert!(a.ends_with(&format!("-pidfile {}", run_paths(&Library { root: "/lib".into() }, "lab").pid.display())));
         assert!(!a.contains(" -S "));
     }
@@ -951,38 +973,28 @@ mod tests {
     fn an_agent_does_not_start_a_machine_with_network_on_a_network_kept_off_the_agents() {
         let mut m = Machine::new("c", "C");
         m.network = NetworkMode::InternetOnly;
-        assert!(agent_blocked(&m, "/usr/bin/kalango-agente", "Celular de Ana").unwrap().contains("Celular de Ana"));
-        assert!(agent_blocked(&m, "", "Celular de Ana").is_none(), "the person (no caller) decides for themselves");
-        assert!(agent_blocked(&m, "/usr/bin/kalango-agente", "").is_none(), "not on a blocked network");
+        assert!(agent_blocked(&m, true, "Celular de Ana").unwrap().contains("Celular de Ana"));
+        assert!(agent_blocked(&m, false, "Celular de Ana").is_none(), "the person decides for themselves");
+        assert!(agent_blocked(&m, true, "").is_none(), "not on a blocked network");
         m.network = NetworkMode::Nat;
-        assert!(agent_blocked(&m, "/usr/bin/kalango-agente", "Celular de Ana").is_some());
+        assert!(agent_blocked(&m, true, "Celular de Ana").is_some());
         m.network = NetworkMode::None;
-        assert!(agent_blocked(&m, "/usr/bin/kalango-agente", "Celular de Ana").is_none(), "no network: fine");
-        // and it is checked in start, before anything runs
-        let d = std::env::temp_dir().join(format!("kvd-bloq-{}", std::process::id()));
-        let lib = Library::at(&d);
-        m.network = NetworkMode::InternetOnly;
-        let st = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "qemu::tests::start_refuses_for_an_agent_on_a_blocked_network_child", "--nocapture"])
-            .env("KVD_FILHO", d.display().to_string())
-            .env("KALANGO_CHAMADOR", "/usr/bin/kalango-agente")
-            .env("KALANGO_REDE_SEM_AGENTES", "Celular de Ana")
-            .output()
-            .unwrap();
-        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stdout));
-        let _ = lib;
+        assert!(agent_blocked(&m, true, "Celular de Ana").is_none(), "no network: fine");
     }
 
-    /// Run by the test above in a child process (its own environment).
     #[test]
-    fn start_refuses_for_an_agent_on_a_blocked_network_child() {
-        let Some(d) = std::env::var_os("KVD_FILHO") else { return };
-        let lib = Library::at(PathBuf::from(d));
-        let mut m = Machine::new("c", "C");
-        m.network = NetworkMode::InternetOnly;
-        let e = start(&lib, &m, &host(), StartOptions::default()).unwrap_err();
-        assert!(e.contains("Celular de Ana"), "{e}");
-        assert!(!run_paths(&lib, "c").pid.exists());
+    fn the_loader_s_variables_do_not_reach_qemu() {
+        let keys = ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "GCONV_PATH", "GIO_EXTRA_MODULES", "HOME", "PATH", "XDG_RUNTIME_DIR"];
+        let out = loader_vars(keys.iter().map(std::ffi::OsString::from));
+        assert_eq!(out, ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "GCONV_PATH", "GIO_EXTRA_MODULES"].map(std::ffi::OsString::from).to_vec());
+    }
+
+    #[test]
+    fn the_process_s_program_is_compared() {
+        let me = std::process::id() as i32;
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        assert!(same_exe(me, &exe));
+        assert!(!same_exe(me, Path::new("/usr/bin/sh")), "another program");
     }
 
     #[test]

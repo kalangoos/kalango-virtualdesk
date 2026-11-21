@@ -2,6 +2,7 @@
 #![allow(clippy::type_complexity)]
 
 mod agent;
+mod caller;
 mod catalog;
 mod gpu;
 mod guard;
@@ -23,6 +24,21 @@ mod vnc;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    // run by an agent around kalangod (inside the agents' slice): only reading; machines change through kalangod's
+    // vm.* tools, with their approvals (see caller.rs)
+    if caller::in_agents_slice() {
+        let rest = args.get(2..).unwrap_or_default();
+        if args.get(1).map(String::as_str) == Some("ferramenta") && caller::read_only_call(rest) {
+            return tools::cli(rest);
+        }
+        let why = i18n::tr("Agents use virtual machines through kalangod's vm.* tools (with their approvals), not by running Kalango VirtualDesk.");
+        if args.get(1).map(String::as_str) == Some("ferramenta") {
+            println!("{}", serde_json::json!({ "erro": why }));
+        } else {
+            eprintln!("{why}");
+        }
+        return std::process::ExitCode::FAILURE;
+    }
     if args.get(1).map(String::as_str) == Some("ferramenta") {
         return tools::cli(&args[2..]);
     }

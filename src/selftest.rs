@@ -681,10 +681,14 @@ pub fn network(dir: &Path, iso: &Path) -> Result<(), String> {
     let m = lib.create(m)?;
     let id = m.id.clone();
     let r = network_steps(&lib, &host, &id, port).inspect_err(|e| println!("FAIL {e}"));
-    if qemu::is_running(&lib, &id) {
-        let _ = qemu::kill(&lib, &id);
+    // whatever happened (a step that failed half-way too): every machine of this test's library is turned off and
+    // deleted — the machine and any copy made of it
+    for m in lib.list() {
+        if qemu::is_running(&lib, &m.id) {
+            let _ = qemu::kill(&lib, &m.id);
+        }
+        let _ = lib.delete(&m.id);
     }
-    let _ = lib.delete(&id);
     r
 }
 

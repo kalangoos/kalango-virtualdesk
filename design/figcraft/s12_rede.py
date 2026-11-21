@@ -114,7 +114,9 @@ for t in by_text(group_nodes, "PORTAS REDIRECIONADAS"):
 for n in group_nodes:
     if n.get("name") == "chip · na hora":
         cmd("node.set", {"ids": [n["id"]], "x": 330})
-cmd("edit.delete", {"ids": by_name(group_nodes, "Porta · TCP 8080 → 80")})
+# a copy has no forwarded port (vm.clonar leaves them out unless the network is NAT)
+cmd("edit.delete", {"ids": by_name(group_nodes, "Porta · TCP 8080 → 80") + by_name(group_nodes, "Porta · TCP 2222 → 22")})
+text(net, 16, 140, "Nenhuma.", 13, 400, "text2", name="sem portas")
 for t in by_text(group_nodes, "+ Redirecionar porta"):
     cmd("node.set", {"ids": [t], "y": 184})
 # "Isolar da rede" is now the "Sem rede" mode: the row goes

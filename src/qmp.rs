@@ -17,8 +17,13 @@ pub struct Qmp {
 impl Qmp {
     /// Connects, reads the greeting and enters command mode.
     pub fn connect(path: &Path) -> Result<Qmp, String> {
+        Qmp::connect_within(path, Duration::from_secs(10))
+    }
+
+    /// As `connect`, waiting at most `wait` for each answer (a QEMU that hangs does not hang the caller).
+    pub fn connect_within(path: &Path, wait: Duration) -> Result<Qmp, String> {
         let s = UnixStream::connect(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        s.set_read_timeout(Some(wait)).ok();
         let w = s.try_clone().map_err(|e| e.to_string())?;
         let mut q = Qmp { w, r: BufReader::new(s), events: vec![] };
         let greet = q.read()?;

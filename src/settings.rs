@@ -248,6 +248,7 @@ mod tests {
         // taking one off, or the plain card, is fine
         assert!(apply(&lib, &h, &id, Setting::Usb { vendor: "0781".into(), product: "5581".into(), name: String::new(), on: false }).is_ok());
         assert!(apply(&lib, &h, &id, Setting::Gpu(GpuMode::Basic, None)).is_ok());
+        let _ = std::fs::remove_dir_all(&lib.root);
     }
 
     #[test]

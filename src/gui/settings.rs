@@ -801,6 +801,11 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
         c.set_margin_top(14);
         c.set_margin_bottom(8);
         g.append(&c);
+        if m.forwards.is_empty() {
+            let l = label(tr("None."), "ka-texto-medio");
+            l.set_margin_bottom(8);
+            g.append(&l);
+        }
         for (i, f) in m.forwards.iter().enumerate() {
             let r = hbox(10, "ka-poco ka-linha-porta");
             r.append(&label(&format!("{} {} → {}", f.proto.to_uppercase(), f.host, f.guest), "ka-mono"));
