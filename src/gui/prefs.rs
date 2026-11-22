@@ -19,7 +19,10 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     group_add(
         &g,
         &setting_row(
-            &ui.lib.root.display().to_string(),
+            &match ui.lib.root.strip_prefix(crate::library::person_home()) {
+                Ok(r) => format!("~/{}", r.display()),
+                Err(_) => ui.lib.root.display().to_string(),
+            },
             &trf("{s} free", &[("s", crate::model::bytes_label(ui.host.borrow().free_bytes))]),
             Some("folder"),
             Some(open.upcast_ref()),
@@ -58,15 +61,16 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     sc.upcast()
 }
 
-/// What KalangoOS's agents may do with the machines (frame 26): one row per group of `vm.*` tools, with when it asks.
+/// What KalangoOS's agents may do with the machines (frames 38/39): one row per group of `vm.*` tools, with when it asks.
 fn agents(ui: &Rc<Ui>) -> gtk::Box {
     use crate::tools::{ask_for, copies_ask, set_ask, set_copies_ask, Ask, CROSSING_GROUPS, GROUPS, TOOLS};
     let g = group(tr("What the agents can do"));
     g.append(&para(tr("What KalangoOS's agents can do with VirtualDesk (MCP tools through kalangod)."), "ka-texto2"));
     let grid = gtk::Grid::new();
     grid.add_css_class("ka-tabela");
+    // (frames 38/39: rows 46 px apart with a hairline between them; the selects 152 and 176 px wide)
     grid.set_column_spacing(18);
-    grid.set_row_spacing(10);
+    grid.set_row_spacing(0);
     grid.set_margin_top(12);
     for (i, h) in [tr("Tool"), tr("What it does"), tr("Level"), tr("Asks for approval"), tr("On sandbox copies")].iter().enumerate() {
         grid.attach(&caps(h), i as i32, 0, 1, 1);
@@ -84,15 +88,25 @@ fn agents(ui: &Rc<Ui>) -> gtk::Box {
         let tools: Vec<_> = TOOLS.iter().filter(|t| t.group == *group_id).collect();
         let names = tools.iter().map(|t| t.name).collect::<Vec<_>>().join(" · ");
         let first = tools[0];
-        let r = row as i32 + 1;
-        grid.attach(&label(&names, "ka-mono"), 0, r, 1, 1);
+        let r = row as i32 * 2 + 2;
+        let line = separator();
+        line.set_margin_top(if row == 0 { 8 } else { 0 });
+        if row > 0 {
+            grid.attach(&line, 0, r - 1, 5, 1);
+        }
+        let n = label(&names, "ka-mono");
+        n.set_valign(gtk::Align::Center);
+        grid.attach(&n, 0, r, 1, 1);
         let d = label(tr(first.description), "ka-texto2");
         d.set_hexpand(true);
         d.set_wrap(true);
+        d.set_max_width_chars(70);
+        d.set_valign(gtk::Align::Center);
         grid.attach(&d, 1, r, 1, 1);
         let (lt, tok) = level(first.risk, group_id);
         let c = chip(&lt, tok);
         c.set_halign(gtk::Align::Start);
+        c.set_valign(gtk::Align::Center);
         grid.attach(&c, 2, r, 1, 1);
         let mut opts = vec![Ask::Never, Ask::FirstTime];
         if *group_id == "snapshot" {
@@ -107,6 +121,9 @@ fn agents(ui: &Rc<Ui>) -> gtk::Box {
         };
         let now = ask_for(group_id);
         let sel = select(&opts.iter().map(|a| words(*a)).collect::<Vec<_>>(), opts.iter().position(|a| *a == now).unwrap_or(0));
+        sel.set_size_request(152, -1);
+        sel.set_margin_top(5);
+        sel.set_margin_bottom(5);
         // level 4 cannot be loosened
         sel.set_sensitive(*group_id != "desligar");
         if *group_id == "desligar" {
@@ -127,6 +144,9 @@ fn agents(ui: &Rc<Ui>) -> gtk::Box {
             let copts = [Ask::Always, Ask::Never];
             let cw = [tr("asks every time").to_string(), tr("never").to_string()];
             let cs = select(&cw, copts.iter().position(|a| *a == copies_ask(group_id)).unwrap_or(0));
+            cs.set_size_request(176, -1);
+            cs.set_margin_top(5);
+            cs.set_margin_bottom(5);
             let (u, gid) = (ui.clone(), group_id.to_string());
             cs.connect_selected_notify(move |d| {
                 if let Some(a) = copts.get(d.selected() as usize) {
@@ -145,6 +165,7 @@ fn agents(ui: &Rc<Ui>) -> gtk::Box {
             };
             let l = label(what, "ka-fraco");
             l.set_halign(gtk::Align::Start);
+            l.set_valign(gtk::Align::Center);
             grid.attach(&l, 4, r, 1, 1);
         }
     }

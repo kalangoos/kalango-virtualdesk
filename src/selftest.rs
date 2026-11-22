@@ -378,6 +378,10 @@ pub fn alpine_agent(lib: &Library, id: &str) -> Result<(), String> {
     };
     // the boot may still be printing when we type: try a few times
     for attempt in 0..3 {
+        // a fresh login prompt first (a key lost while the boot was still printing leaves a half-typed name, or a
+        // password prompt: an empty line clears either)
+        type_text("\n");
+        std::thread::sleep(Duration::from_secs(4));
         type_text("root\n");
         std::thread::sleep(Duration::from_secs(2));
         type_text("ip link set eth0 up; udhcpc -i eth0 -q; printf \"https://dl-cdn.alpinelinux.org/alpine/latest-stable/main\\nhttps://dl-cdn.alpinelinux.org/alpine/latest-stable/community\\n\" > /etc/apk/repositories; apk update -q; apk add -q qemu-guest-agent; for p in /sys/class/virtio-ports/*; do [ \"$(cat $p/name)\" = org.qemu.guest_agent.0 ] && qemu-ga -d -m virtio-serial -p /dev/$(basename $p); done\n");
@@ -926,4 +930,168 @@ pub fn downloads(dir: &Path) -> Result<(), String> {
     step("Alpine: downloaded and checked", Ok(format!("{} MB in {:.1} s", size >> 20, t0.elapsed().as_secs_f64())))?;
     println!("downloads checked");
     Ok(())
+}
+
+/// `kalango-virtualdesk --testar-copias <pasta> <imagem.iso>`: what a sandbox copy gets of its template, on a real
+/// machine. The copy inherits no snapshot (its list is empty and its disk holds none, so going back reaches only its
+/// own), and the template's memory goes into a copy only when nothing of the person's was ever in it since the last
+/// cold boot: a person's file read through the drive marks every snapshot taken after it — even with the file
+/// ejected before the snapshot — and the copy of such a snapshot boots from its disk.
+pub fn copies(dir: &Path, iso: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let iso = &std::fs::canonicalize(iso).map_err(|e| e.to_string())?;
+    let lib = Library::at(dir.join("maquinas"));
+    let host = Host::detect(&lib);
+    let mut m = Machine::new("", "Modelo");
+    m.memory_mb = 512;
+    m.disks[0].size_gb = 1;
+    m.cdrom = Some(iso.display().to_string());
+    m.boot_cd_first = true;
+    m.sound = false;
+    // (the guest agent comes from the internet; the copies have no network)
+    m.clipboard = false;
+    let m = lib.create(m)?;
+    let id = m.id.clone();
+    // a file of the person's (made up), which the machine will read through its drive
+    let secret = dir.join("senhas.txt");
+    // (a drive reads whole 2 KB sectors: a few of them)
+    std::fs::write(&secret, "SEGREDO-DE-TESTE-4821\n".repeat(512)).map_err(|e| e.to_string())?;
+    let r = copies_steps(&lib, &host, &id, iso, &secret).inspect_err(|e| println!("FAIL {e}"));
+    for m in lib.list() {
+        if qemu::is_running(&lib, &m.id) {
+            let _ = qemu::kill(&lib, &m.id);
+        }
+        let _ = lib.delete(&m.id);
+    }
+    r
+}
+
+fn copies_steps(lib: &Library, host: &Host, id: &str, iso: &Path, secret: &Path) -> Result<(), String> {
+    use crate::settings::{apply, Setting as S};
+    let check = |name: &str, ok: bool, detail: String| step(name, if ok { Ok(detail) } else { Err(detail) });
+    let take = |name: &str| -> Result<String, String> {
+        let tag = lib.load(id)?.next_snapshot_tag();
+        let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
+        let mut mm = lib.load(id)?;
+        mm.snapshots.push(Snapshot { tag: tag.clone(), name: name.into(), parent: None, created: crate::model::now(), with_memory: mem, description: String::new() });
+        lib.save(&mm)?;
+        Ok(tag)
+    };
+    // a cold boot with the system's disc image: clean
+    qemu::start(lib, &lib.load(id)?, host, Default::default())?;
+    step("guest agent", alpine_agent(lib, id).map(|_| String::new()))?;
+    check("a cold boot with a disc image is clean", !crate::taint::now(lib, id), String::new())?;
+    let clean = take("limpo")?;
+    check("its snapshot is clean", !crate::taint::tainted(lib, id, &clean), clean.clone())?;
+    // the person's file in the drive, read by the machine, then ejected before the snapshot
+    apply(lib, host, id, S::Cdrom(Some(secret.display().to_string())))?;
+    let (_, read) = guest(lib, id, "for i in 1 2 3 4 5 6; do head -c 64 /dev/sr0 2>/dev/null | grep -q SEGREDO && break; sleep 1; done; head -c 64 /dev/sr0")?;
+    check("the machine read the file through its drive", read.contains("SEGREDO-DE-TESTE-4821"), read.chars().take(40).collect())?;
+    apply(lib, host, id, S::Cdrom(None))?;
+    check("ejected: still marked (it was read)", crate::taint::now(lib, id), String::new())?;
+    let marked = take("depois do arquivo")?;
+    check("the snapshot taken after it is marked", crate::taint::tainted(lib, id, &marked), marked.clone())?;
+    // the template, off; the drive back to the system's image
+    qemu::kill(lib, id)?;
+    let mut t = lib.load(id)?;
+    t.template = true;
+    t.cdrom = Some(iso.display().to_string());
+    lib.save(&t)?;
+    let no_snapshots_in = |c: &str| -> Result<(), String> {
+        let cm = lib.load(c)?;
+        let on_disk: Vec<String> = cm.disks.iter().flat_map(|d| qemu::disk_snapshots(&lib.disk_path(&cm, d))).collect();
+        check(&format!("{c}: no snapshot in its list nor its disk"), cm.snapshots.is_empty() && on_disk.is_empty(), format!("{:?} {on_disk:?}", cm.snapshots.iter().map(|s| &s.tag).collect::<Vec<_>>()))?;
+        for tag in [&clean, &marked] {
+            let back = crate::tools::run(lib, "vm.snapshot", &serde_json::json!({"id": c, "acao": "voltar", "tag": tag}));
+            check(&format!("{c}: going back to the template's {tag} is impossible"), back.is_err(), back.err().unwrap_or_default())?;
+        }
+        Ok(())
+    };
+    // the marked snapshot: the copy boots from its disk, never with that memory
+    let made = crate::tools::run(lib, "vm.clonar", &serde_json::json!({"id": id, "snapshot": marked, "rede": "nenhuma"}))?;
+    let c1 = made.value["id"].as_str().unwrap_or("").to_string();
+    check("copy of the marked snapshot: boots from disk", made.value["com_memoria"] == serde_json::json!(false), made.value.to_string())?;
+    no_snapshots_in(&c1)?;
+    qemu::kill(lib, &c1)?;
+    let _ = lib.delete(&c1);
+    // the clean snapshot: the memory loads, the drive is empty, and the snapshot is gone from the copy's disk
+    let made = crate::tools::run(lib, "vm.clonar", &serde_json::json!({"id": id, "snapshot": clean, "rede": "nenhuma"}))?;
+    let c2 = made.value["id"].as_str().unwrap_or("").to_string();
+    check("copy of the clean snapshot: loads its memory", made.value["com_memoria"] == serde_json::json!(true), made.value.to_string())?;
+    let (code, out) = guest(lib, &c2, "head -c 64 /dev/sr0 2>&1; echo")?;
+    check("the copy's drive is empty", !out.contains("SEGREDO") && !out.contains("CD001"), format!("{code} {}", out.trim().chars().take(60).collect::<String>()))?;
+    no_snapshots_in(&c2)?;
+    // a snapshot the copy takes itself: it can go back to that one
+    let own = take_on(lib, &c2)?;
+    let back = crate::tools::run(lib, "vm.snapshot", &serde_json::json!({"id": c2, "acao": "voltar", "tag": own}));
+    check("the copy goes back to its own snapshot", back.is_ok(), back.err().unwrap_or_default())?;
+    qemu::kill(lib, &c2)?;
+    let _ = lib.delete(&c2);
+    // a snapshot with no mark (an older version's) counts as marked
+    let mut v: serde_json::Value = std::fs::read(lib.dir(id).join("memoria-com-dados.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    v["snapshots"].as_object_mut().map(|o| o.remove(&clean));
+    std::fs::write(lib.dir(id).join("memoria-com-dados.json"), v.to_string()).map_err(|e| e.to_string())?;
+    let made = crate::tools::run(lib, "vm.clonar", &serde_json::json!({"id": id, "snapshot": clean, "rede": "nenhuma"}))?;
+    let c3 = made.value["id"].as_str().unwrap_or("").to_string();
+    check("an unmarked (older) snapshot: boots from disk", made.value["com_memoria"] == serde_json::json!(false), made.value.to_string())?;
+    qemu::kill(lib, &c3)?;
+    let _ = lib.delete(&c3);
+    println!("copies checked");
+    Ok(())
+}
+
+fn take_on(lib: &Library, id: &str) -> Result<String, String> {
+    let tag = lib.load(id)?.next_snapshot_tag();
+    let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
+    let mut mm = lib.load(id)?;
+    mm.snapshots.push(Snapshot { tag: tag.clone(), name: "da cópia".into(), parent: None, created: crate::model::now(), with_memory: mem, description: String::new() });
+    lib.save(&mm)?;
+    Ok(tag)
+}
+
+/// `kalango-virtualdesk --preparar-modelo <pasta-das-maquinas> <id>`: (test helper) makes a live Alpine machine a
+/// clean sandbox template: its snapshots are dropped, it boots cold from its disc image, its guest agent starts, and
+/// one snapshot with memory ("base limpa", clean by taint.rs) is taken.
+pub fn prepare_template(dir: &Path, id: &str) -> Result<(), String> {
+    let lib = Library::at(dir);
+    let host = Host::detect(&lib);
+    if qemu::is_running(&lib, id) {
+        qemu::kill(&lib, id)?;
+    }
+    let mut m = lib.load(id)?;
+    for d in &m.disks {
+        for tag in qemu::disk_snapshots(&lib.disk_path(&m, d)) {
+            qemu::delete_disk_snapshot(&lib.disk_path(&m, d), &tag)?;
+        }
+    }
+    m.snapshots.clear();
+    m.current_snapshot = None;
+    m.saved_state = false;
+    // (marking it a template is the person's choice — and what tests check: left as it was)
+    // a template's memory goes into copies only with nothing of the person's attached: no clipboard, no shared
+    // folder, no USB device, no microphone (taint.rs)
+    m.clipboard = false;
+    m.microphone = false;
+    m.shared.clear();
+    m.usb.clear();
+    lib.save(&m)?;
+    let _ = std::fs::remove_file(lib.dir(id).join("memoria-com-dados.json"));
+    let _ = std::fs::remove_file(lib.dir(id).join("discos-dos-snapshots.json"));
+    qemu::start(&lib, &m, &host, Default::default())?;
+    let r = alpine_agent(&lib, id).and_then(|_| {
+        if crate::taint::now(&lib, id) {
+            return Err("the template's memory is marked (something of the person's is attached)".into());
+        }
+        let tag = lib.load(id)?.next_snapshot_tag();
+        let mem = qemu::snapshot_save(&lib, &lib.load(id)?, &tag)?;
+        let mut mm = lib.load(id)?;
+        mm.snapshots.push(Snapshot { tag: tag.clone(), name: "base limpa".into(), parent: None, created: crate::model::now(), with_memory: mem, description: String::new() });
+        lib.save(&mm)?;
+        println!("template {id}: snapshot {tag} (memory {mem}, clean)");
+        Ok(())
+    });
+    let _ = qemu::kill(&lib, id);
+    r
 }

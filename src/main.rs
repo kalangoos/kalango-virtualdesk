@@ -19,6 +19,7 @@ mod qemu;
 mod qmp;
 mod selftest;
 mod settings;
+mod taint;
 mod tools;
 mod vnc;
 
@@ -57,6 +58,40 @@ fn main() -> std::process::ExitCode {
         let Some(id) = args.get(2) else { return std::process::ExitCode::FAILURE };
         let lib = library::Library::open_default();
         return match selftest::alpine_agent(&lib, id) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    // where the machines and the agents' rules live (from the passwd home; for checks and support)
+    if args.get(1).map(String::as_str) == Some("--pastas") {
+        println!(
+            "{}",
+            serde_json::json!({
+                "maquinas": library::Library::open_default().root,
+                "configuracao": library::kalango_config_dir().join("virtualdesk"),
+            })
+        );
+        return std::process::ExitCode::SUCCESS;
+    }
+    if args.get(1).map(String::as_str) == Some("--testar-copias") {
+        let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --testar-copias <pasta> <imagem.iso>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::copies(std::path::Path::new(dir), std::path::Path::new(iso)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
+    if args.get(1).map(String::as_str) == Some("--preparar-modelo") {
+        let (Some(dir), Some(id)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --preparar-modelo <pasta-das-maquinas> <id>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::prepare_template(std::path::Path::new(dir), id) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");

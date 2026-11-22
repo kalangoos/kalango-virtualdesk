@@ -7,7 +7,7 @@
 //!   kalango-virtualdesk ferramenta NOME '{args}'               → {"valor": …, "resumo": "…", "inverso": {…}|null}
 //!                                                                or {"erro": "…"}
 //!
-//! The first step reads the person's choices in Ajustes › Agentes (frame 26: never / the first time / when going back /
+//! The first step reads the person's choices in Ajustes › Agentes (frames 38/39: never / the first time / when going back /
 //! always); the second does the work through the same code as the windows (`settings::apply`, `qemu::*`), so what an
 //! agent changes is checked the same way and shows in the open window. `inverso` is the call that undoes the action
 //! (the timeline's Desfazer).
@@ -138,7 +138,7 @@ pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-// ------------------------------------------------------------------ the person's choices (frame 26)
+// ------------------------------------------------------------------ the person's choices (frames 38/39)
 
 /// When a group asks the person first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +178,30 @@ pub const GROUPS: &[(&str, Ask)] = &[
     ("executar", Ask::Always),
     ("desligar", Ask::Always),
 ];
+
+/// How strict a choice is (asks more → higher).
+fn strictness(a: Ask) -> u8 {
+    match a {
+        Ask::Never => 0,
+        Ask::FirstTime => 1,
+        Ask::WhenGoingBack => 2,
+        Ask::Always => 3,
+    }
+}
+
+/// An old policy file, kept only where it is at least as strict as the defaults (for `library::migrate_config`): an
+/// unprotected file may have been loosened by an agent.
+pub fn stricter_policy(old: &Value) -> Value {
+    let mut grupos = serde_json::Map::new();
+    for (g, default) in GROUPS {
+        if let Some(a) = old["grupos"][*g].as_str().and_then(Ask::parse) {
+            if strictness(a) > strictness(*default) && (a != Ask::WhenGoingBack || *g == "snapshot") {
+                grupos.insert(g.to_string(), json!(a.id()));
+            }
+        }
+    }
+    json!({ "grupos": grupos })
+}
 
 /// The person's choices for the agents: in ~/.config/kalango (from passwd), the folder kalangod protects.
 pub fn policy_path() -> PathBuf {
@@ -668,26 +692,54 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
     if name_taken(&lib.list(), &name) {
         return Err(trf("there is already a machine called “{n}”", &[("n", name.clone())]));
     }
+    // the snapshot the copy starts from (named, or the template's latest with memory: a ready machine in under a
+    // second), checked before anything is copied
+    let latest = src.snapshots.iter().rev().find(|s| s.with_memory).map(|s| s.tag.clone());
+    let start_from = match a["snapshot"].as_str().filter(|k| !k.is_empty()).map(str::to_string).or(latest) {
+        Some(key) => Some(src.snapshot(&key).or_else(|| src.snapshots.iter().find(|s| s.name == key)).cloned().ok_or_else(|| trf("there is no snapshot “{s}”", &[("s", key.clone())]))?),
+        None => None,
+    };
     let mut m = lib.clone_machine(&src, &name)?;
     let mut memory_ok = make_sandbox(&mut m, &src.id, network);
+    // the copy inherits no snapshot: only the one state it starts from, and that one is gone from its disk once it
+    // has started. Going back on a copy reaches only snapshots it took itself — never the template's memory
+    let keep = start_from.as_ref().map(|s| s.tag.clone());
+    m.snapshots.clear();
+    m.current_snapshot = None;
+    m.saved_state = false;
+    for f in ["memoria-com-dados.json", "discos-dos-snapshots.json"] {
+        let _ = std::fs::remove_file(lib.dir(&m.id).join(f));
+    }
+    let _ = std::fs::remove_dir_all(lib.dir(&m.id).join("snapshots"));
+    let strip = |except: Option<&str>| -> Result<(), String> {
+        for d in &m.disks {
+            let p = lib.disk_path(&m, d);
+            for tag in qemu::disk_snapshots(&p) {
+                if Some(tag.as_str()) != except {
+                    qemu::delete_disk_snapshot(&p, &tag)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = strip(keep.as_deref()) {
+        let _ = lib.delete(&m.id);
+        return Err(e);
+    }
     lib.save(&m)?;
     let copied_ms = t0.elapsed().as_millis() as u64;
     let mut started = false;
-    // no snapshot named: the template's latest one with memory (a ready machine in under a second), if it has one
-    let latest = m.snapshots.iter().rev().find(|s| s.with_memory).map(|s| s.tag.clone());
-    if let Some(key) = a["snapshot"].as_str().filter(|k| !k.is_empty()).map(str::to_string).or(latest) {
-        let key = key.as_str();
-        let snap = m.snapshot(key).or_else(|| m.snapshots.iter().find(|s| s.name == key)).cloned().ok_or_else(|| trf("there is no snapshot “{s}”", &[("s", key.to_string())]))?;
-        // a template drawn by this computer's GPU (virgl) has that card in its memory: the copy, with the plain card,
-        // starts from the snapshot's disk instead (it boots)
-        // a snapshot whose memory was taken with a file in the drive that is not a disc image (the window takes any
-        // file) may hold what the machine read from it: the copy boots from the snapshot's disk instead. With a
-        // real disc image, the memory loads and the copy's drive is simply empty
-        memory_ok &= memory_free_of_files(lib, &src, &snap.tag);
+    if let Some(snap) = start_from {
+        // the template's memory goes into the copy only when it is clean: not drawn by this computer's GPU (virgl)
+        // nor with the microphone's card (other devices than the copy's), and holding nothing of the person's
+        // (taint.rs: a file in the drive, a shared folder, a file copied in, the clipboard, a USB device, at any moment
+        // since its last cold boot). Otherwise the copy boots from the snapshot's disk
+        memory_ok &= !crate::taint::tainted(lib, &src.id, &snap.tag);
         let r = if snap.with_memory && memory_ok {
-            qemu::snapshot_load(lib, &m, host, &snap.tag, true).map_err(qemu::explain_snapshot)
+            // loaded, then gone from the copy's disk (it has its memory now)
+            qemu::snapshot_load(lib, &m, host, &snap.tag, true).map_err(qemu::explain_snapshot).and_then(|_| qemu::snapshot_delete(lib, &m, &snap.tag))
         } else {
-            qemu::snapshot_load(lib, &m, host, &snap.tag, false).and_then(|_| qemu::start_or_resume(lib, &m, host).map(|_| ()))
+            qemu::snapshot_load(lib, &m, host, &snap.tag, false).and_then(|_| strip(None)).and_then(|_| qemu::start_or_resume(lib, &m, host).map(|_| ()))
         };
         if let Err(e) = r {
             let _ = qemu::kill(lib, &m.id);
@@ -695,7 +747,6 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
             return Err(e);
         }
         let mut mm = lib.load(&m.id)?;
-        mm.current_snapshot = Some(snap.tag.clone());
         mm.last_run = Some(crate::model::now());
         lib.save(&mm)?;
         started = true;
@@ -725,14 +776,6 @@ pub fn is_disc_image(p: &Path) -> bool {
         && f.read_exact(&mut vd).is_ok()
         && matches!(&vd[1..6], b"CD001" | b"BEA01" | b"NSR02" | b"NSR03");
     iso_udf || ((ext == "img" || ext == "raw" || ext == "iso") && (mbr || gpt))
-}
-
-/// Whether a template's snapshot with memory can be given to a copy: not when a file that is not a disc image was in
-/// its drive when it was taken (its memory may hold what the machine read from it). Older snapshots, with nothing
-/// recorded, go by the template's drive now.
-pub fn memory_free_of_files(lib: &Library, template: &Machine, tag: &str) -> bool {
-    let disc = qemu::recorded_disc(lib, &template.id, tag).or_else(|| template.cdrom.clone()).unwrap_or_default();
-    disc.is_empty() || is_disc_image(Path::new(&disc))
 }
 
 /// Whether a new copy's name would be another machine's id or name (a tool naming it would then mean that one).
@@ -990,6 +1033,12 @@ fn copy_file(lib: &Library, a: &Value) -> Result<Out, String> {
         if data.len() as u64 > MAX_COPY {
             return Err(tr("Files up to 64 MB; share a folder for bigger ones.").into());
         }
+        // a file of this computer goes into the machine's memory (taint.rs)
+        crate::taint::mark(lib, &m.id);
+        // its folder, made if missing (as `cp` into a new folder would need; the guest agent opens only files)
+        if let Some(parent) = Path::new(to).parent().filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/")) {
+            let _ = g.run("/bin/mkdir", &["-p", &parent.to_string_lossy()], Duration::from_secs(10));
+        }
         let h = g.execute("guest-file-open", Some(json!({ "path": to, "mode": "w" })))?;
         for chunk in data.chunks(1 << 20) {
             g.execute("guest-file-write", Some(json!({ "handle": h, "buf-b64": b64_encode(chunk) })))?;
@@ -1150,7 +1199,7 @@ mod tests {
     fn only_a_call_that_asked_the_first_time_is_remembered() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("kvd-lembrar-{}", std::process::id()));
-        std::env::set_var("KALANGO_VIRTUALDESK_TEST_CONFIG", d.join("kalango"));
+        std::env::set_var("KALANGO_VIRTUALDESK_TEST_HOME", &d);
         std::env::set_var("KALANGO_VIRTUALDESK_DIR", d.join("maquinas"));
         std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/agente-lembrar");
         let lib = Library::open_default();
@@ -1228,32 +1277,6 @@ mod tests {
         assert!(machine(&lib, &json!({"id": "copia", "maquina": "minha"})).is_err(), "two machines named at once");
         assert!(machine(&lib, &json!({"nome": "copia"})).is_err(), "nome is never which machine (vm.clonar's new name)");
         assert!(machine(&lib, &json!({})).is_err());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_copy_boots_from_disk_when_the_template_s_memory_saw_a_file() {
-        let d = std::env::temp_dir().join(format!("kvd-memoria-{}", std::process::id()));
-        let lib = Library::at(d.join("maquinas"));
-        let mut t = Machine::new("modelo", "modelo");
-        let iso = d.join("alpine.iso");
-        std::fs::create_dir_all(&d).unwrap();
-        let mut b = vec![0u8; 0x8000 + 2048];
-        b[0x8001..0x8006].copy_from_slice(b"CD001");
-        std::fs::write(&iso, &b).unwrap();
-        let secret = d.join("senhas.txt");
-        std::fs::write(&secret, "segredo").unwrap();
-        // nothing recorded (an older snapshot): the template's drive now decides
-        t.cdrom = Some(secret.display().to_string());
-        lib.save(&t).unwrap();
-        assert!(!memory_free_of_files(&lib, &t, "s1"));
-        t.cdrom = Some(iso.display().to_string());
-        assert!(memory_free_of_files(&lib, &t, "s1"), "a real disc image: the memory loads, the copy's drive is empty");
-        // recorded: what was in the drive when it was taken, whatever is there now
-        std::fs::write(lib.dir("modelo").join("discos-dos-snapshots.json"), json!({"s1": secret.display().to_string(), "s2": ""}).to_string()).unwrap();
-        assert!(!memory_free_of_files(&lib, &t, "s1"));
-        t.cdrom = Some(secret.display().to_string());
-        assert!(memory_free_of_files(&lib, &t, "s2"), "taken with the drive empty");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1359,7 +1382,7 @@ mod tests {
     fn the_person_s_choices_decide_who_asks() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("kvd-tools-{}", std::process::id()));
-        std::env::set_var("KALANGO_VIRTUALDESK_TEST_CONFIG", d.join("kalango"));
+        std::env::set_var("KALANGO_VIRTUALDESK_TEST_HOME", &d);
         // the test's own library from the start (a question about a machine reads the library)
         std::env::set_var("KALANGO_VIRTUALDESK_DIR", d.join("maquinas"));
         assert!(!needs_approval("vm.listar", &json!({})).unwrap().0);

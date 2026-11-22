@@ -53,11 +53,20 @@ cargo test --release       # testes automáticos
   vm.copiar_arquivo); o padrão é perguntar sempre. Microfone, área de transferência e rede maior que "só internet"
   perguntam sempre. Numa cópia, um CD só entra pela janela, escolhido por você (um agente faria qualquer arquivo
   parecer uma imagem de disco); nas suas máquinas, um agente só põe no CD uma imagem de disco (ISO 9660, UDF ou
-  tabela de partições). A cópia nunca leva o CD do modelo; se o snapshot do modelo foi tirado com um arquivo que não
-  é imagem de disco no CD, a cópia liga do disco em vez de carregar a memória. Renomear uma máquina sua pergunta
+  tabela de partições). A cópia nunca leva o CD do modelo nem os snapshots dele: a lista de snapshots da cópia
+  começa vazia e o disco dela não guarda nenhum (só pode voltar aos que ela mesma tirar). A memória do modelo só vai
+  para a cópia quando está limpa: desde o último início a frio nada seu esteve ligado à máquina — um arquivo que não
+  é imagem de disco no CD (mesmo ejetado antes do snapshot), pasta compartilhada, arquivo copiado para dentro, área de
+  transferência, microfone, USB (`memoria-com-dados.json` na pasta da máquina). Senão, ou num snapshot sem essa marca
+  (de uma versão antiga), a cópia liga do disco do snapshot. Renomear uma máquina sua pergunta
   sempre (o nome é o que as aprovações seguintes mostram).
-- As escolhas sobre os agentes (`agentes.json`, `rede.json`) ficam em `~/.config/kalango/virtualdesk/`, a pasta pessoal
-  do passwd — a mesma que o kalangod protege dos agentes —, nunca em `$XDG_CONFIG_HOME`.
+- As escolhas sobre os agentes (`agentes.json`, `rede.json`) ficam em `~/.config/kalango/virtualdesk/` e as máquinas em
+  `~/.local/share/kalango/virtualdesk/`, sempre na pasta pessoal do passwd (a que o kalangod protege dos agentes),
+  nunca em `$XDG_CONFIG_HOME`/`$XDG_DATA_HOME`. Um `agentes.json`/`rede.json` que uma versão antiga deixou em
+  `$XDG_CONFIG_HOME` vem uma vez, só no que é pelo menos tão estrito quanto o padrão. Máquinas guardadas em
+  `$XDG_DATA_HOME` por uma versão antiga não são movidas (mova a pasta à mão). `kalango-virtualdesk --pastas` mostra
+  onde estão. Testes usam `KALANGO_VIRTUALDESK_TEST_HOME` no lugar da pasta do passwd; o kalangod tira essa variável
+  (e `KALANGO_VIRTUALDESK_DIR`) do que roda, a não ser numa sessão de teste.
 - Abrir o programa (janela ou linha de comando) não cria nada na sua pasta pessoal: a pasta das máquinas nasce com a
   primeira máquina.
 - Máquinas: `$XDG_DATA_HOME/kalango/virtualdesk/maquinas/<máquina>/` (`machine.json`, `disk.qcow2`, variáveis
@@ -76,7 +85,10 @@ cargo test --release       # testes automáticos
   neste computador; "só internet" e "sem rede" não; a internet responde com "só internet"). `--testar-baixar <pasta>`:
   o download de um sistema (servidor de mentira na própria máquina, SHA-256 certo e errado, e o Alpine "virt" de
   verdade, ~70 MB). `--testar-ajustes`, `--testar-gpu` e `--testar-integrado` cobrem os ajustes, o 3D e o modo
-  integrado.
+  integrado. `--testar-copias <pasta> <imagem.iso>`: o que uma cópia de sandbox recebe do modelo (nenhum snapshot;
+  memória só limpa: um arquivo lido pelo CD, mesmo ejetado antes do snapshot, faz a cópia ligar do disco).
+  `--preparar-modelo <pasta-das-maquinas> <id>`: deixa um Alpine ao vivo pronto como modelo de sandbox (um snapshot
+  com memória limpa e o agente da máquina rodando).
 - Variáveis para testar sem tocar nas suas máquinas: `KALANGO_VIRTUALDESK_DIR=<pasta>` (a biblioteca),
   `KALANGO_VIRTUALDESK_PAGINA=<página>`, `KALANGO_VIRTUALDESK_TEMA=claro|escuro`,
   `KALANGO_VIRTUALDESK_TAMANHO=1500x910`, `KALANGO_VIRTUALDESK_CAPTURA=<arquivo.png>` (+ `_CAPTURA_SAIR`).

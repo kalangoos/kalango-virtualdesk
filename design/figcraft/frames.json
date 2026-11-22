@@ -24,7 +24,6 @@
  "agente_janela": 224054,
  "agente_sugestoes": 224539,
  "mcp_aprovacao": 225019,
- "mcp_permissoes": 225457,
  "integrado_desktop_claro": 228943,
  "agente_biblioteca_claro": 229121,
  "gpu_claro": 229380,
@@ -36,6 +35,6 @@
  "rede_sandbox_claro": 290827,
  "geral_modelo": 289186,
  "geral_modelo_claro": 289562,
- "mcp_permissoes_copias": 294316,
- "mcp_permissoes_copias_claro": 294874
+ "mcp_permissoes_copias": 298969,
+ "mcp_permissoes_copias_claro": 299535
 }

@@ -128,25 +128,6 @@ pub fn recorded_card(lib: &Library, id: &str, tag: &str) -> Option<SoundCard> {
 }
 
 /// Records the card the running QEMU has for a snapshot just taken.
-fn discs_file(lib: &Library, id: &str) -> PathBuf {
-    lib.dir(id).join("discos-dos-snapshots.json")
-}
-
-/// The disc that was in the drive when a snapshot with memory was taken (its memory may hold what the machine read
-/// from it): Some("") for none, None when not recorded (an older snapshot).
-pub fn recorded_disc(lib: &Library, id: &str, tag: &str) -> Option<String> {
-    let v: serde_json::Value = std::fs::read(discs_file(lib, id)).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
-    v[tag].as_str().map(str::to_string)
-}
-
-fn record_disc(lib: &Library, id: &str, tag: &str) {
-    let disc = lib.load(id).ok().and_then(|m| m.cdrom).unwrap_or_default();
-    let p = discs_file(lib, id);
-    let mut v: serde_json::Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
-    v[tag] = json!(disc);
-    let _ = std::fs::write(&p, v.to_string());
-}
-
 fn record_card(lib: &Library, id: &str, tag: &str) {
     let Some(card) = std::fs::read_to_string(run_paths(lib, id).dir.join("placa-de-som")).ok().and_then(|w| SoundCard::from_word(w.trim())) else { return };
     let p = cards_file(lib, id);
@@ -560,6 +541,8 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
     }
     enforce_network(lib, m);
+    // a cold boot (a snapshot or saved state loaded next says otherwise): the memory has only what is attached now
+    crate::taint::cold_boot(lib, m);
     Ok(notices)
 }
 
@@ -659,11 +642,16 @@ pub fn state(lib: &Library, id: &str) -> Option<String> {
 /// Puts an image in the CD/DVD drive (or empties it) while the machine runs.
 pub fn change_cd(lib: &Library, id: &str, iso: Option<&Path>) -> Result<(), String> {
     let mut q = qmp(lib, id)?;
+    // a file that is not a disc image: the machine may read it into memory (taint.rs)
+    if iso.is_some_and(|p| !crate::tools::is_disc_image(p)) {
+        crate::taint::mark(lib, id);
+    }
     match iso {
         Some(p) => q
             .execute(
                 "blockdev-change-medium",
-                Some(json!({ "id": "cdrom0", "filename": p.display().to_string(), "format": "raw", "read-only-mode": "read-only" })),
+                // (forced, as the eject is: a guest that locked its tray would otherwise refuse the person's change)
+                Some(json!({ "id": "cdrom0", "filename": p.display().to_string(), "format": "raw", "read-only-mode": "read-only", "force": true })),
             )
             .map(|_| ()),
         None => q.execute("eject", Some(json!({ "id": "cdrom0", "force": true }))).map(|_| ()),
@@ -675,6 +663,7 @@ pub fn usb_attach(lib: &Library, id: &str, vendor: &str, product: &str, on: bool
     let mut q = qmp(lib, id)?;
     let dev = format!("usb-{vendor}-{product}");
     if on {
+        crate::taint::mark(lib, id);
         q.execute(
             "device_add",
             Some(json!({ "driver": "usb-host", "bus": "xhci.0", "vendorid": format!("0x{vendor}"), "productid": format!("0x{product}"), "id": dev })),
@@ -819,6 +808,7 @@ pub fn set_clipboard_channel(lib: &Library, id: &str, on: bool) -> Result<(), St
     let mut m = Machine::new(id, "");
     m.clipboard = true;
     if on {
+        crate::taint::mark(lib, id);
         vdagent_on(&mut q);
     } else {
         vdagent_off(&mut q, &m);
@@ -850,7 +840,7 @@ pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, Stri
         }
         if r.is_ok() {
             record_card(lib, &m.id, tag);
-            record_disc(lib, &m.id, tag);
+            crate::taint::record(lib, &m.id, tag);
         }
         r.map(|_| true)
     } else {
@@ -883,6 +873,7 @@ pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_me
             match load_into_running(lib, m, tag) {
                 Ok(()) => {
                     record_card(lib, &m.id, tag);
+                    crate::taint::loaded(lib, m, tag);
                     return Ok(());
                 }
                 Err(e) if devices_differ(&e) && i + 1 < cards.len() => last = e,
@@ -956,6 +947,11 @@ pub fn disk_snapshots(path: &Path) -> Vec<String> {
     String::from_utf8_lossy(&out.stdout).lines().skip(2).filter_map(|l| l.split_whitespace().nth(1).map(String::from)).collect()
 }
 
+/// Deletes a snapshot from a disk file of a machine that is off.
+pub fn delete_disk_snapshot(disk: &Path, tag: &str) -> Result<(), String> {
+    img_snapshot(disk, "-d", tag)
+}
+
 fn img_snapshot(disk: &Path, op: &str, tag: &str) -> Result<(), String> {
     let out = Command::new(qemu_img_bin()).args(["snapshot", op, tag]).arg(disk).output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -984,7 +980,7 @@ pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
         return Err(e);
     }
     record_card(lib, &m.id, SAVED_STATE_TAG);
-    record_disc(lib, &m.id, SAVED_STATE_TAG);
+    crate::taint::record(lib, &m.id, SAVED_STATE_TAG);
     drop(q);
     kill(lib, &m.id)
 }
@@ -1032,6 +1028,9 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
     }
     let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-state", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
     let _ = q.wait_job("del-state", Duration::from_secs(120));
+    if loaded.is_ok() {
+        crate::taint::loaded(lib, m, SAVED_STATE_TAG);
+    }
     match loaded {
         Ok(()) => Ok(notes),
         // the state did not load with any sound card (the settings changed since?): the machine starts fresh, and says

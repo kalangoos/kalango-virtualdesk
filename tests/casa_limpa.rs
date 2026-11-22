@@ -26,11 +26,16 @@ fn kalango_paths(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The program with only a fresh home: no XDG_* folders, no library named, no test config.
+/// The program with a fresh home in place of the passwd one (`KALANGO_VIRTUALDESK_TEST_HOME`: where the library and
+/// the agents' rules go), and HOME and the XDG folders pointing elsewhere inside the same test folder — which the
+/// program must not use either.
 fn fresh(home: &Path) -> Command {
     let mut c = Command::new(BIN);
     c.env_clear()
-        .env("HOME", home)
+        .env("KALANGO_VIRTUALDESK_TEST_HOME", home.join("passwd"))
+        .env("HOME", home.join("env-home"))
+        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+        .env("XDG_DATA_HOME", home.join("xdg-data"))
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("LANG", "C.UTF-8")
         .env("XDG_RUNTIME_DIR", home.join("run"))
@@ -50,6 +55,12 @@ fn the_tools_and_the_window_create_nothing_in_a_fresh_home() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(home.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    // the folders it would use are the (test) passwd home's — so the checks below watch the right place
+    let o = fresh(&home).arg("--pastas").output().unwrap();
+    let p: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let passwd = home.join("passwd");
+    assert_eq!(p["maquinas"], serde_json::json!(passwd.join(".local/share/kalango/virtualdesk/maquinas")));
+    assert_eq!(p["configuracao"], serde_json::json!(passwd.join(".config/kalango/virtualdesk")));
     // what kalangod asks (reading) and what it runs for the agents (refused here without its proof)
     for args in [
         vec!["ferramenta", "vm.listar", "{}"],

@@ -253,14 +253,30 @@ impl Library {
 
 /// The person's ~/.config/kalango, from passwd — the folder kalangod protects from the agents. Never
 /// XDG_CONFIG_HOME: a session can point that anywhere, and the agents' rules (agentes.json, rede.json) must stay where
-/// agents cannot write. (Tests, which must not touch the real home, name their own folder in
-/// KALANGO_VIRTUALDESK_TEST_CONFIG; kalangod clears the environment of what it runs, so this never reaches an agent's
-/// call on an installed system.)
+/// agents cannot write. A file left at XDG_CONFIG_HOME by an older version is brought over once (`migrate_config`).
 pub fn kalango_config_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("KALANGO_VIRTUALDESK_TEST_CONFIG").map(PathBuf::from).filter(|p| p.is_absolute()) {
-        return d;
+    static MIGRATED: std::sync::Once = std::sync::Once::new();
+    let dir = person_home().join(".config/kalango");
+    if test_home().is_none() {
+        MIGRATED.call_once(|| {
+            if let Some(old) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+                migrate_config(&old.join("kalango/virtualdesk"), &dir.join("virtualdesk"));
+            }
+        });
     }
-    passwd_home().join(".config/kalango")
+    dir
+}
+
+/// Tests only: a home to use instead of the one in passwd (`KALANGO_VIRTUALDESK_TEST_HOME`), so a test never touches
+/// the real one. kalangod removes this variable from what it runs unless it is itself a test session, so it never
+/// reaches an agent's call.
+fn test_home() -> Option<PathBuf> {
+    std::env::var_os("KALANGO_VIRTUALDESK_TEST_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// The home the program's files go under: the one in passwd (or a test's, above). Never HOME or the XDG variables.
+pub fn person_home() -> PathBuf {
+    test_home().unwrap_or_else(passwd_home)
 }
 
 /// The home in passwd for this user (HOME only if passwd has none).
@@ -280,11 +296,36 @@ pub fn passwd_home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
 
+/// Brings agentes.json and rede.json from where an older version kept them (XDG_CONFIG_HOME, which agents may have
+/// been able to write) to the protected folder, once, when the new file does not exist yet — keeping only what is at
+/// least as strict as the defaults: each group asks at least as the default does, no "never" for copies, no
+/// remembered "first time" approvals; every blocked network stays, and the IPv6 prefix only if it blocks more.
+pub fn migrate_config(old: &Path, new: &Path) {
+    if old == new {
+        return;
+    }
+    let read = |f: &str| std::fs::read_to_string(old.join(f)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let write = |f: &str, v: &serde_json::Value| {
+        let _ = std::fs::create_dir_all(new);
+        let _ = std::fs::write(new.join(f), serde_json::to_string_pretty(v).unwrap_or_default());
+    };
+    if !new.join("agentes.json").exists() {
+        if let Some(v) = read("agentes.json") {
+            write("agentes.json", &crate::tools::stricter_policy(&v));
+        }
+    }
+    if !new.join("rede.json").exists() {
+        if let Some(mut v) = read("rede.json") {
+            if v["prefixo_ipv6"].as_u64().is_some_and(|n| n > 56) {
+                v.as_object_mut().map(|o| o.remove("prefixo_ipv6"));
+            }
+            write("rede.json", &v);
+        }
+    }
+}
+
 fn data_home() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
+    person_home().join(".local/share")
 }
 
 fn hash(s: &str) -> u32 {
@@ -462,6 +503,32 @@ pub fn free_space(p: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_unprotected_config_comes_over_once_only_as_strict_as_the_defaults() {
+        let d = std::env::temp_dir().join(format!("kvd-migrar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (old, new) = (d.join("xdg/kalango/virtualdesk"), d.join("casa/.config/kalango/virtualdesk"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(
+            old.join("agentes.json"),
+            r#"{"grupos": {"executar": "nunca", "listar": "sempre", "snapshot": "sempre", "ajustes": "nunca"}, "copias": {"copiar_arquivo": "nunca"}, "aprovados": {"ajustes": ["/usr/bin/x"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(old.join("rede.json"), r#"{"bloquear": ["192.0.2.0/24"], "prefixo_ipv6": 64, "vpn": ["198.51.100.0/24"]}"#).unwrap();
+        migrate_config(&old, &new);
+        let a: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(new.join("agentes.json")).unwrap()).unwrap();
+        // looser than the defaults: dropped; stricter: kept; "never" for copies and remembered approvals: dropped
+        assert_eq!(a, serde_json::json!({"grupos": {"listar": "sempre", "snapshot": "sempre"}}));
+        let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(new.join("rede.json")).unwrap()).unwrap();
+        assert_eq!(r, serde_json::json!({"bloquear": ["192.0.2.0/24"], "vpn": ["198.51.100.0/24"]}), "a longer IPv6 prefix blocks less: dropped");
+        // once: the new file is never overwritten
+        std::fs::write(old.join("agentes.json"), r#"{"grupos": {"criar": "nunca"}}"#).unwrap();
+        std::fs::write(new.join("agentes.json"), r#"{"grupos": {"criar": "sempre"}}"#).unwrap();
+        migrate_config(&old, &new);
+        assert!(std::fs::read_to_string(new.join("agentes.json")).unwrap().contains("sempre"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn temp(name: &str) -> Library {
         let d = std::env::temp_dir().join(format!("kvd-test-{name}-{}", std::process::id()));
