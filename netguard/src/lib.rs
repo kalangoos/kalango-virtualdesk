@@ -545,9 +545,9 @@ mod tests {
             let mut a: libc::sockaddr_in = std::mem::zeroed();
             a.sin_family = libc::AF_INET as libc::sa_family_t;
             a.sin_port = 8080u16.to_be();
-            a.sin_addr.s_addr = u32::from(Ipv4Addr::new(192, 168, 0, 17)).to_be();
+            a.sin_addr.s_addr = u32::from(Ipv4Addr::new(192, 168, 0, 23)).to_be();
             let t = target(&a as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as u32);
-            assert_eq!(t, Some(("192.168.0.17".parse().unwrap(), 8080)));
+            assert_eq!(t, Some(("192.168.0.23".parse().unwrap(), 8080)));
             let mut u: libc::sockaddr_un = std::mem::zeroed();
             u.sun_family = libc::AF_UNIX as libc::sa_family_t;
             assert_eq!(target(&u as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_un>() as u32), None);
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn the_delegated_ipv6_prefix_and_named_networks_are_refused() {
-        let nets = vec![("2001:db8:1:2::10".parse().unwrap(), 64), ("fe80::1".parse().unwrap(), 64), ("192.168.0.17".parse().unwrap(), 24)];
+        let nets = vec![("2001:db8:1:2::10".parse().unwrap(), 64), ("fe80::1".parse().unwrap(), 64), ("192.168.0.23".parse().unwrap(), 24)];
         let wide = widen_v6(&nets, 56);
         assert_eq!(wide, vec![("2001:db8:1:2::10".parse().unwrap(), 56)]);
         let p = Policy { dns: vec![], host: vec![], nets: [nets, wide, parse_extra("203.0.113.7, 2001:db8:9::/48")].concat() };
