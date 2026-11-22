@@ -1,5 +1,6 @@
 {
  "% of this computer's {n} CPUs · {w}": "% das {n} CPUs deste computador · {w}",
+ "1 machine on · measured every second, straight from its process": "1 máquina ligada · medido a cada segundo, direto no processo dela",
  "Apply": "Aplicar",
  "CPU {c}% of its processors · memory {u}": "CPU {c}% dos processadores dela · memória {u}",
  "CPU {c}% · memory {u}": "CPU {c}% · memória {u}",

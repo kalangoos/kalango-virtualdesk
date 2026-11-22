@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! pagina maquinas            # shows a page
+//! ajustes-de <id> network    # a machine's settings at a section (cpu, folder, network…)
 //! clicar Ligar               # the first visible button labelled (or with the tooltip) "Ligar"
 //! clicar-em <id> Ligar       # the same, inside the card of machine <id>
 //! esperar 2000               # milliseconds
@@ -118,6 +119,15 @@ pub fn run(ui: &Rc<Ui>, file: PathBuf) {
                     ui.go(rest);
                     true
                 }
+                // a machine's settings at a section (its glyph: cpu, folder, network…), as its card's menu opens them
+                "ajustes-de" => {
+                    let (id, section) = rest.split_once(' ').unwrap_or((rest, "cpu"));
+                    let ok = ui.machine(id).is_some();
+                    if ok {
+                        super::settings::open_section(&ui, id, section);
+                    }
+                    ok
+                }
                 "clicar" | "clicar-em" | "clicar-principal" => {
                     let (scope, text) =
                         if cmd == "clicar-em" { rest.split_once(' ').map(|(a, b)| (Some(a), b)).unwrap_or((None, rest)) } else { (None, rest) };
@@ -174,6 +184,11 @@ pub fn run(ui: &Rc<Ui>, file: PathBuf) {
                 // types a request into the agent's open panel and sends it
                 "escrever-agente" => {
                     fn find_entry(w: &gtk::Widget, inside: bool) -> Option<gtk::Entry> {
+                        // a finished panel hides its field (one request per panel): a hidden one does not count, so
+                        // the next request goes through "Buscar ou pedir" and opens a new panel, as a person's would
+                        if !w.is_visible() {
+                            return None;
+                        }
                         let inside = inside || w.has_css_class("ka-painel-agente");
                         if inside {
                             if let Some(e) = w.downcast_ref::<gtk::Entry>() {

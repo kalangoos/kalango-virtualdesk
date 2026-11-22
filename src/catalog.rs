@@ -24,8 +24,11 @@ pub struct Entry {
     pub id: &'static str,
     pub name: &'static str,
     pub desc: &'static str,
-    /// token of the tile's colour
+    /// token of the tile's colour, and the letter on it (kept with each system for the design scripts and a fallback
+    /// tile; the screens show the system's own mark)
+    #[allow(dead_code)]
     pub color: &'static str,
+    #[allow(dead_code)]
     pub letter: &'static str,
     pub size_hint: &'static str,
     pub source: Source,

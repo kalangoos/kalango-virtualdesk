@@ -36,6 +36,8 @@ pub enum Setting {
     },
     Sound(bool),
     Microphone(bool),
+    /// a template for sandboxes (agents may copy it)
+    Template(bool),
     GrowDisk {
         index: usize,
         gb: u64,
@@ -59,6 +61,7 @@ pub fn live(s: &Setting) -> bool {
         s,
         Setting::Name(_)
             | Setting::Os(_)
+            | Setting::Template(_)
             | Setting::FullscreenOnStart(_)
             | Setting::Cdrom(_)
             | Setting::Clipboard(_)
@@ -82,6 +85,11 @@ pub fn apply(lib: &Library, host: &Host, id: &str, s: Setting) -> Result<Effect,
             return Err(tr("This computer has no Secure Boot firmware (package ovmf).").into())
         }
         Setting::Firmware(Firmware::Uefi) if host.ovmf_code.is_none() => return Err(tr("UEFI firmware (package ovmf) is not installed.").into()),
+        Setting::Template(true) if m.sandbox_of.is_some() => return Err(tr("A sandbox copy cannot be a template.").into()),
+        // a sandbox copy runs code an agent chose: no device or GPU of this computer goes into it
+        Setting::Usb { on: true, .. } | Setting::Gpu(GpuMode::Dedicated | GpuMode::Partitioned | GpuMode::Shared3d, _) if m.sandbox_of.is_some() => {
+            return Err(tr("A sandbox copy does not take devices or the GPU of this computer.").into())
+        }
         Setting::GrowDisk { .. } if running => return Err(tr("Turn the machine off to grow its disk.").into()),
         Setting::GrowDisk { index, gb } => {
             let d = m.disks.get(*index).ok_or("no such disk")?;
@@ -152,6 +160,7 @@ pub fn apply(lib: &Library, host: &Host, id: &str, s: Setting) -> Result<Effect,
         }
         Setting::Sound(b) => m.sound = b,
         Setting::Microphone(b) => m.microphone = b,
+        Setting::Template(b) => m.template = b,
         Setting::Gpu(mode, dev) => {
             m.gpu = mode;
             m.gpu_device = if matches!(mode, GpuMode::Dedicated | GpuMode::Partitioned) { dev } else { None };
@@ -221,6 +230,25 @@ mod tests {
         m.disks[0].size_gb = 1;
         let m = lib.create(m).unwrap();
         (lib, m.id)
+    }
+
+    #[test]
+    fn a_sandbox_copy_takes_no_device_or_gpu_of_this_computer() {
+        let (lib, id) = lib("caixa");
+        let mut m = lib.load(&id).unwrap();
+        m.sandbox_of = Some("modelo".into());
+        lib.save(&m).unwrap();
+        let mut h = host();
+        h.render_node = Some("/dev/dri/renderD128".into());
+        let usb = Setting::Usb { vendor: "0781".into(), product: "5581".into(), name: "Pendrive".into(), on: true };
+        assert!(apply(&lib, &h, &id, usb).is_err());
+        assert!(apply(&lib, &h, &id, Setting::Gpu(GpuMode::Shared3d, None)).is_err());
+        assert!(apply(&lib, &h, &id, Setting::Gpu(GpuMode::Dedicated, Some("0000:0c:00.0".into()))).is_err());
+        assert!(lib.load(&id).unwrap().usb.is_empty());
+        // taking one off, or the plain card, is fine
+        assert!(apply(&lib, &h, &id, Setting::Usb { vendor: "0781".into(), product: "5581".into(), name: String::new(), on: false }).is_ok());
+        assert!(apply(&lib, &h, &id, Setting::Gpu(GpuMode::Basic, None)).is_ok());
+        let _ = std::fs::remove_dir_all(&lib.root);
     }
 
     #[test]

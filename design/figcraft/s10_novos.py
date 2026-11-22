@@ -1,4 +1,4 @@
-"""17–26 · GPU, modo integrado, agentes e MCP."""
+"""17–25 · GPU, modo integrado, agentes e MCP (o 26 virou os frames 38/39, s14_copias.py)."""
 import sys
 
 from common import *  # noqa: F403
@@ -426,41 +426,10 @@ def mcp_approval():
     print(fr, export(fr, "25-mcp-aprovacao-e-linha-do-tempo"))
 
 
-def mcp_permissions():
-    fr, win = desktop(X, Y, "Kalango VirtualDesk · Ajustes · o que os agentes podem fazer")
-    c = chrome(win, "ajustes")
-    text(c, 24, 20, "Ajustes", 22, 600)
-    text(c, 24, 52, "O que os agentes do KalangoOS podem fazer com o VirtualDesk (ferramentas MCP pelo kalangod)", 12, 400, "muted")
-    W = 1388
-    g = frame(c, 24, 92, W, 750, "Permissões por ferramenta", fill="surface", radius=6, stroke="border")
-    caps(g, 16, 14, "Ferramentas")
-    for i, h_ in enumerate(["Ferramenta", "O que faz", "Nível", "Pede aprovação"]):
-        caps(g, [16, 260, 860, 1080][i], 44, h_, "muted")
-    tools = [("vm.listar", "lista as máquinas e o estado de cada uma", "1 · ler", "nunca"),
-             ("vm.captura_de_tela", "uma imagem da tela de uma máquina ligada", "1 · ler", "nunca"),
-             ("vm.ajustes", "lê e muda processadores, memória, pastas, rede…", "2 · mudar", "na primeira vez"),
-             ("vm.ligar · vm.pausar", "liga, pausa e continua", "2 · mudar", "na primeira vez"),
-             ("vm.snapshot", "tira, lista e volta a snapshots", "2 · mudar", "ao voltar"),
-             ("vm.criar", "cria de um ISO ou do catálogo", "2 · mudar", "sempre"),
-             ("vm.pastas", "compartilha pastas suas com uma máquina", "3 · seus arquivos", "sempre"),
-             ("vm.copiar_arquivo", "copia arquivos para dentro ou para fora", "3 · seus arquivos", "sempre"),
-             ("vm.executar", "roda um comando dentro da máquina", "3 · sistema da máquina", "sempre"),
-             ("vm.desligar · vm.apagar", "desliga ou apaga uma máquina", "4 · destrutivo", "sempre")]
-    for i, (t, d, lv, ap) in enumerate(tools):
-        y = 70 + i * 64
-        if i:
-            frame(g, 16, y - 6, W - 32, 1, "linha", fill="border")
-        text(g, 16, y + 12, t, 12, 600, mono=True)
-        text(g, 260, y + 12, d, 12, 400, "text2")
-        col = {"1": "teal", "2": "blue", "3": "gold", "4": "red"}[lv[0]]
-        chip(g, 860, y + 10, lv, col)
-        inst("select", g, 1080, y + 4, {"Valor": ap}, w=W - 1080 - 16)
-    annotate(win, "Os níveis são os do kalangod (1 ler … 4 destrutivo); 'sempre' não pode ser afrouxado para o nível 4. "
-                  "Motion: trocar uma opção mostra um visto ao lado por 1,2 s; a mudança também entra na linha do tempo.")
-    save_id("mcp_permissoes", fr)
-    print(fr, export(fr, "26-ajustes-permissoes-dos-agentes"))
+# (26 · "Ajustes · o que os agentes podem fazer" was retired: the whole Ajustes page, with the column for sandbox
+# copies, is frames 38/39 — s14_copias.py)
 
 
 {"gpu": gpu, "gpu_aprovacao": gpu_approval, "integrado_desktop": integrated_desktop, "integrado_lancador": integrated_launcher,
  "integrado_variantes": integrated_variants, "agente_biblioteca": agent_library, "agente_janela": agent_vm, "agente_sugestoes": agent_results,
- "mcp_aprovacao": mcp_approval, "mcp_permissoes": mcp_permissions}[WHICH]()
+ "mcp_aprovacao": mcp_approval}[WHICH]()

@@ -155,6 +155,21 @@ fn set(ui: &Rc<Ui>, p: &Rc<Page>, s: Setting) {
     }
 }
 
+/// A group whose title has a chip beside it (when its settings take effect), as the frames draw it.
+fn group_with_chip(title: &str, when: &str, token: &str) -> gtk::Box {
+    let g = group(title);
+    if let Some(c) = g.first_child() {
+        g.remove(&c);
+        let h = hbox(8, "ka-caps-linha");
+        c.set_margin_bottom(0);
+        h.append(&c);
+        h.append(&chip(when, token));
+        h.set_margin_bottom(10);
+        g.prepend(&h);
+    }
+    g
+}
+
 /// A chip next to a setting's title: "na hora", "ao religar" or "indisponível · why".
 fn mark(row: &gtk::Box, kind: &str, why: &str) {
     let (t, tok) = match kind {
@@ -228,7 +243,10 @@ fn build(ui: &Rc<Ui>, p: &Rc<Page>) {
     p.building.set(true);
     let (words, _, _) = super::library_page::state_words(ui, &m);
     p.title.set_text(&trf("Settings · {n}", &[("n", m.name.clone())]));
-    p.sub.set_text(&format!("{} › {} · {}", tr("Machines"), m.name, words.to_lowercase()));
+    p.sub.set_text(&match &m.sandbox_of {
+        Some(t) => format!("{} › {} · {} · {}", tr("Machines"), m.name, trf("disposable copy of {t}", &[("t", t.clone())]), words.to_lowercase()),
+        None => format!("{} › {} · {}", tr("Machines"), m.name, words.to_lowercase()),
+    });
     let sec = p.section.borrow().clone();
     let group_of = SECTIONS.iter().find(|s| s.0 == sec).map(|s| s.1).unwrap_or("hw");
     // the sections (the Design System's Item lateral)
@@ -300,7 +318,7 @@ fn switch(on: bool) -> gtk::Switch {
 
 fn general(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine) {
     let g = group(tr("General"));
-    let (fb, e, _) = field(tr("Name"), &m.name, "", Some("display"));
+    let (fb, e, _) = field(tr("Name"), &m.name, tr("Shown in the library and in the dock"), Some("display"));
     let (u, pp) = (ui.clone(), p.clone());
     e.connect_changed(move |e| {
         let t = e.text().trim().to_string();
@@ -309,7 +327,7 @@ fn general(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine) {
         }
     });
     g.append(&fb);
-    let (fb, e, _) = field(tr("System"), &m.os, "", None);
+    let (fb, e, _) = field(tr("System"), &m.os, "", Some("display"));
     fb.set_margin_top(12);
     let (u, pp) = (ui.clone(), p.clone());
     e.connect_changed(move |e| {
@@ -322,6 +340,26 @@ fn general(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine) {
     info.set_selectable(true);
     g.append(&info);
     p.content.append(&g);
+    // a template for the agents' sandboxes (frame 36): copying it asks only the first time, any other machine every
+    // time. A copy is never a template.
+    if m.sandbox_of.is_none() {
+        let s = group(tr("Agents' sandbox"));
+        let sw = switch(m.template);
+        let (u, pp) = (ui.clone(), p.clone());
+        sw.connect_active_notify(move |s| {
+            let on = s.is_active();
+            set(&u, &pp, Setting::Template(on));
+        });
+        let r = setting_row(
+            tr("Template for sandboxes"),
+            tr("Agents may make disposable copies of this machine, asking only the first time. Copying a machine that is not a template asks every time."),
+            Some("shield"),
+            Some(sw.upcast_ref()),
+        );
+        mark(&r, "agora", "");
+        group_add(&s, &r);
+        p.content.append(&s);
+    }
     let d = group(tr("Delete"));
     let r = setting_row(
         tr("Delete this machine"),
@@ -580,7 +618,12 @@ fn choose_iso(ui: &Rc<Ui>, p: &Rc<Page>, id: &str) {
 
 fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     // shared folders
-    let g = group(&format!("{} · {}", tr("Shared folders"), tr("at the next start")));
+    let g = group_with_chip(tr("Shared folders"), tr("at the next start"), "gold");
+    if m.shared.is_empty() && m.sandbox_of.is_some() {
+        let l = para(tr("None. A sandbox copy takes none of your folders; sharing one asks for your approval."), "ka-texto-medio");
+        l.set_margin_bottom(8);
+        g.append(&l);
+    }
     for (i, s) in m.shared.iter().enumerate() {
         let r = hbox(10, "ka-poco ka-linha-pasta");
         r.append(&icons::icon("folder", "accent", 24));
@@ -678,7 +721,8 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
         let _ = &id;
         set(&u, &pp, Setting::Clipboard(on));
     });
-    let r = setting_row(tr("Copy and paste between this computer and the machine"), tr("Text both ways"), None, Some(cs.upcast_ref()));
+    let clip_sub = if m.sandbox_of.is_some() { tr("Off in the copy; turning it on asks your approval when an agent asks") } else { tr("Text both ways") };
+    let r = setting_row(tr("Copy and paste between this computer and the machine"), clip_sub, None, Some(cs.upcast_ref()));
     mark(&r, "agora", "");
     group_add(&g, &r);
     let agent_state = if !running {
@@ -695,8 +739,21 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     row2.set_homogeneous(true);
     // USB
     let g = group(tr("USB"));
-    let devs: Vec<_> = crate::qemu::host_usb().into_iter().filter(|u| !u.hub && u.vendor != "1d6b").collect();
-    if devs.is_empty() {
+    // a sandbox copy takes no device of this computer (the settings refuse it): it says so instead of the list
+    let devs: Vec<_> = if m.sandbox_of.is_some() {
+        let r = hbox(10, "");
+        r.append(&icons::icon("shield", "teal", 24));
+        let v = vbox(2, "");
+        v.append(&line(tr("A sandbox copy takes no device of this computer."), "ka-texto"));
+        v.append(&para(tr("No pen drive, camera or microphone: what it runs was chosen by an agent."), "ka-fraco2"));
+        r.append(&v);
+        g.append(&r);
+        vec![]
+    } else {
+        crate::qemu::host_usb().into_iter().filter(|u| !u.hub && u.vendor != "1d6b").collect()
+    };
+    let devs_empty_ok = m.sandbox_of.is_some();
+    if devs.is_empty() && !devs_empty_ok {
         g.append(&label(tr("No USB device plugged in."), "ka-fraco"));
     }
     let mut any_denied = false;
@@ -729,22 +786,44 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     row2.append(&g);
     // network
     let g = group(tr("Network"));
-    let mode = select(&[tr("NAT").to_string(), tr("No network").to_string()], if m.network == NetworkMode::Nat { 0 } else { 1 });
+    // the three modes, in this order in the selector (the Design System's "Seletor")
+    const MODES: [NetworkMode; 3] = [NetworkMode::Nat, NetworkMode::InternetOnly, NetworkMode::None];
+    let mode = select(
+        &[tr("Internet and home network").to_string(), tr("Internet only").to_string(), tr("No network").to_string()],
+        MODES.iter().position(|x| *x == m.network).unwrap_or(0),
+    );
     mode.set_size_request(200, -1);
     let (u, pp) = (ui.clone(), p.clone());
     mode.connect_selected_notify(move |d| {
-        let n = if d.selected() == 0 { NetworkMode::Nat } else { NetworkMode::None };
+        let n = MODES.get(d.selected() as usize).copied().unwrap_or_default();
         set(&u, &pp, Setting::Network(n));
         build(&u, &pp);
     });
-    let r = setting_row(tr("Mode"), tr("The machine reaches the internet through this computer"), None, Some(mode.upcast_ref()));
+    let what = match m.network {
+        NetworkMode::Nat => tr("Reaches the internet, your home network and this computer"),
+        NetworkMode::InternetOnly => tr("Without your home network and this computer"),
+        NetworkMode::None => tr("No connection; the cable is unplugged"),
+    };
+    let r = setting_row(tr("Mode"), what, None, Some(mode.upcast_ref()));
     mark(&r, "religar", "");
     group_add(&g, &r);
-    if m.network == NetworkMode::Nat {
-        let c = caps(&format!("{} · {}", tr("Forwarded ports"), tr("applies now")));
+    if m.network != NetworkMode::None {
+        // the caption and its chip "applies now" (frames 09 and 34)
+        let c = hbox(8, "");
+        c.append(&caps(&if m.network == NetworkMode::InternetOnly {
+            format!("{} · {}", tr("Forwarded ports"), tr("on this computer only"))
+        } else {
+            tr("Forwarded ports").to_string()
+        }));
+        c.append(&chip(tr("applies now"), "teal"));
         c.set_margin_top(14);
         c.set_margin_bottom(8);
         g.append(&c);
+        if m.forwards.is_empty() {
+            let l = label(tr("None."), "ka-texto-medio");
+            l.set_margin_bottom(8);
+            g.append(&l);
+        }
         for (i, f) in m.forwards.iter().enumerate() {
             let r = hbox(10, "ka-poco ka-linha-porta");
             r.append(&label(&format!("{} {} → {}", f.proto.to_uppercase(), f.host, f.guest), "ka-mono"));
@@ -771,7 +850,17 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
         add.append(&hp);
         add.append(&label("→", "ka-fraco"));
         add.append(&gp);
-        let b = link(tr("+ Forward port"));
+        // the editor shows when asked ("+ Forward port", as frames 09 and 34 draw it)
+        add.set_visible(false);
+        let open = link(tr("+ Forward port"));
+        {
+            let (add, me) = (add.clone(), open.clone());
+            open.connect_clicked(move |_| {
+                add.set_visible(true);
+                me.set_visible(false);
+            });
+        }
+        let b = button(tr("Forward"), "");
         let (u, pp) = (ui.clone(), p.clone());
         b.connect_clicked(move |_| {
             let (h, gg) = (hp.value() as u16, gp.value() as u16);
@@ -788,7 +877,28 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
             build(&u, &pp);
         });
         add.append(&b);
+        g.append(&open);
         g.append(&add);
+    }
+    // "internet only" at work: what the machine tried to reach and was refused, since it started
+    if m.network == NetworkMode::InternetOnly && running {
+        let (n, places) = refused(&ui.lib, &m.id);
+        let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+        sep.set_margin_top(14);
+        sep.set_margin_bottom(10);
+        g.append(&sep);
+        let r = hbox(10, "");
+        r.append(&icons::icon("shield", "teal", 24));
+        let v = vbox(2, "");
+        v.append(&line(
+            &refused_label(n),
+            "ka-texto",
+        ));
+        if !places.is_empty() {
+            v.append(&line(&places, "ka-fraco2"));
+        }
+        r.append(&v);
+        g.append(&r);
     }
     row2.append(&g);
     p.content.append(&row2);
@@ -814,4 +924,59 @@ fn sharing(ui: &Rc<Ui>, p: &Rc<Page>, m: &Machine, running: bool) {
     group_add(&g, &r);
     let _ = cpus_label;
     p.content.append(&g);
+}
+
+/// The "internet only" guard's log of a running machine: how many calls it refused, and where they went (the first
+/// three places; this computer's own 127.0.0.1 is 10.0.2.2 inside the machine).
+pub fn refused(lib: &crate::library::Library, id: &str) -> (usize, String) {
+    let text = std::fs::read_to_string(crate::qemu::run_paths(lib, id).dir.join("rede-bloqueada.log")).unwrap_or_default();
+    refused_summary(&text)
+}
+
+/// "Nothing tried…", "1 attempt…", "3 attempts…".
+pub fn refused_label(n: usize) -> String {
+    match n {
+        0 => tr("Nothing tried to reach your home network since it started").to_string(),
+        1 => tr("1 attempt to reach your home network refused since it started").to_string(),
+        _ => trf("{n} attempts to reach your home network refused since it started", &[("n", n.to_string())]),
+    }
+}
+
+fn refused_summary(text: &str) -> (usize, String) {
+    let mut places: Vec<String> = vec![];
+    let mut n = 0;
+    for l in text.lines() {
+        let Some(ip) = l.split_whitespace().nth(1) else { continue };
+        n += 1;
+        let p = if ip.starts_with("127.") || ip == "::1" { format!("10.0.2.2 ({})", tr("this computer")) } else { ip.to_string() };
+        if !places.contains(&p) {
+            places.push(p);
+        }
+    }
+    let more = places.len().saturating_sub(3);
+    places.truncate(3);
+    let mut s = places.join(", ");
+    if more > 0 {
+        s.push_str(&trf(" and {n} more", &[("n", more.to_string())]));
+    }
+    (n, s)
+}
+
+#[cfg(test)]
+mod refused_tests {
+    #[test]
+    fn the_guard_log_is_summed_up() {
+        let log = "1 192.168.0.1 80\n2 127.0.0.1 18977\n3 127.0.0.1 53\n4 169.254.169.254 80\n5 10.0.0.1 80\n6 172.17.0.1 80\n";
+        let (n, s) = super::refused_summary(log);
+        assert_eq!(n, 6);
+        assert!(s.starts_with("192.168.0.1, 10.0.2.2 ("), "{s}");
+        assert!(s.contains("169.254.169.254") && !s.contains("10.0.0.1"), "{s}");
+        assert_eq!(super::refused_summary(""), (0, String::new()));
+        assert_eq!(super::refused_label(1), "1 attempt to reach your home network refused since it started");
+        assert!(super::refused_label(3).starts_with("3 attempts"));
+        assert_eq!(
+            crate::i18n::catalog(Some("pt_BR"))["1 attempt to reach your home network refused since it started"],
+            "1 tentativa de alcançar a rede de casa recusada desde que ligou"
+        );
+    }
 }

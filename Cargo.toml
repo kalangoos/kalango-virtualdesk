@@ -23,5 +23,6 @@ opt-level = 2
 debug = 1
 
 # a project of its own: built inside another repository's folder (the KalangoOS release puts it under apps/), cargo
-# would otherwise take that repository's workspace for its own
+# would otherwise take that repository's workspace for its own. netguard: the "internet only" network (LD_PRELOAD)
 [workspace]
+members = ["netguard"]

@@ -417,7 +417,7 @@ fn update(ui: &Rc<Ui>, p: &Rc<Page>) {
     p.sub.set_text(&if on.is_empty() {
         tr("No machine running").to_string()
     } else {
-        trf("{n} machines on · measured every second, straight from each one's process", &[("n", on.len().to_string())])
+        on_label(on.len())
     });
     let live = ui.live.borrow();
     let given = |m: &Machine| m.memory_mb as f64 * 1048576.0;
@@ -795,5 +795,25 @@ mod tests {
         assert_eq!(nice(1000.0), 1000.0);
         assert_eq!(shrink((0..3600).map(|x| x as f64).collect(), 120).len(), 120);
         assert_eq!(streak(&[0.0, 1.0, 1.0, 1.0], |x| x > 0.5), 3);
+    }
+}
+
+/// The page's subtitle for `n` machines on (n ≥ 1).
+pub fn on_label(n: usize) -> String {
+    if n == 1 {
+        tr("1 machine on · measured every second, straight from its process").to_string()
+    } else {
+        trf("{n} machines on · measured every second, straight from each one's process", &[("n", n.to_string())])
+    }
+}
+
+#[cfg(test)]
+mod plural_tests {
+    #[test]
+    fn one_machine_is_singular() {
+        assert!(super::on_label(1).starts_with("1 machine on ·"), "{}", super::on_label(1));
+        assert!(super::on_label(2).starts_with("2 machines on ·"));
+        let pt = crate::i18n::catalog(Some("pt_BR"));
+        assert!(pt["1 machine on · measured every second, straight from its process"].starts_with("1 máquina ligada ·"));
     }
 }

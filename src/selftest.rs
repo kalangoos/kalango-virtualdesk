@@ -76,11 +76,13 @@ fn steps(dir: &Path, iso: &Path) -> Result<(), String> {
     m.shared.push(crate::model::SharedFolder { path: dir.display().to_string(), tag: "teste".into(), read_only: true });
     let mut m = lib.create(m)?;
     step("create", Ok(format!("{} in {}", m.id, lib.dir(&m.id).display())))?;
-    step("start", qemu::start_or_resume(&lib, &m, &host).map(|n| n.join("; ")))?;
+    // the times are part of the result: how long until QEMU runs, and until the machine shows something
+    let t0 = Instant::now();
+    step("start", qemu::start_or_resume(&lib, &m, &host).map(|n| format!("{} ms {}", t0.elapsed().as_millis(), n.join("; "))))?;
     let paths = qemu::run_paths(&lib, &m.id);
     step("running", qemu::running_pid(&lib, &m.id).map(|p| format!("pid {p}")).ok_or("no process".into()))?;
     let s = vnc::connect(&paths.vnc)?;
-    step("vnc", wait_screen(&s, Duration::from_secs(60)))?;
+    step("vnc", wait_screen(&s, Duration::from_secs(60)).map(|w| format!("{w} · {} ms after start", t0.elapsed().as_millis())))?;
     // boot to the login prompt, log in as root (Alpine's live image has no password) and type something
     std::thread::sleep(Duration::from_secs(25));
     let type_text = |t: &str| {
@@ -376,6 +378,10 @@ pub fn alpine_agent(lib: &Library, id: &str) -> Result<(), String> {
     };
     // the boot may still be printing when we type: try a few times
     for attempt in 0..3 {
+        // a fresh login prompt first (a key lost while the boot was still printing leaves a half-typed name, or a
+        // password prompt: an empty line clears either)
+        type_text("\n");
+        std::thread::sleep(Duration::from_secs(4));
         type_text("root\n");
         std::thread::sleep(Duration::from_secs(2));
         type_text("ip link set eth0 up; udhcpc -i eth0 -q; printf \"https://dl-cdn.alpinelinux.org/alpine/latest-stable/main\\nhttps://dl-cdn.alpinelinux.org/alpine/latest-stable/community\\n\" > /etc/apk/repositories; apk update -q; apk add -q qemu-guest-agent; for p in /sys/class/virtio-ports/*; do [ \"$(cat $p/name)\" = org.qemu.guest_agent.0 ] && qemu-ga -d -m virtio-serial -p /dev/$(basename $p); done\n");
@@ -491,7 +497,8 @@ fn settings_steps(lib: &Library, host: &Host, id: &str, iso: &Path) -> Result<()
     step("restart to apply", qemu::restart_with_new_settings(lib, &lib.load(id)?, host, Duration::from_secs(5)).map(|_| String::new()))?;
     let cl = cmdline(lib, id);
     check("BIOS: no UEFI firmware", !cl.contains("pflash"), String::new())?;
-    check("no network card", cl.contains("-nic none"), String::new())?;
+    check("no network: restricted", cl.contains("restrict=on"), String::new())?;
+    // (the cable unplugged is checked from inside the guest by --testar-rede: QEMU's monitor does not show it)
     let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
     step("boots with BIOS", wait_screen(&s, Duration::from_secs(60)))?;
     s.sender.close();
@@ -642,5 +649,449 @@ pub fn gpu(dir: &Path, iso: &Path) -> Result<(), String> {
     if r.is_ok() {
         println!("shared 3D works");
     }
+    r
+}
+
+/// `kalango-virtualdesk --testar-rede <pasta> <imagem.iso>`: the three network modes on a real machine, probed from
+/// inside the guest. A server on this computer (on every address) is reached from the machine with NAT — the control,
+/// so the probe is known to work — and refused with "internet only" and with no network; the internet answers with
+/// "internet only" (DNS and HTTPS). The machine changes mode by loading the same snapshot with memory, which also
+/// checks that the mode never changes the machine's devices.
+pub fn network(dir: &Path, iso: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let iso = &std::fs::canonicalize(iso).map_err(|e| e.to_string())?;
+    let lib = Library::at(dir.join("maquinas"));
+    let host = Host::detect(&lib);
+    step("guard built in", host.netguard.map(|b| format!("{} bytes", b.len())).ok_or_else(|| "no guard in this build".to_string()))?;
+    // a server on every address of this computer: what the machine must not reach unless its network is NAT
+    let server = std::net::TcpListener::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let port = server.local_addr().map_err(|e| e.to_string())?.port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut c in server.incoming().flatten() {
+            let mut b = [0u8; 1024];
+            let _ = c.read(&mut b);
+            let _ = c.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nkalango");
+        }
+    });
+    let mut m = Machine::new("", "Rede");
+    m.memory_mb = 512;
+    m.disks[0].size_gb = 1;
+    m.cdrom = Some(iso.display().to_string());
+    m.boot_cd_first = true;
+    m.sound = false;
+    let m = lib.create(m)?;
+    let id = m.id.clone();
+    let r = network_steps(&lib, &host, &id, port).inspect_err(|e| println!("FAIL {e}"));
+    // whatever happened (a step that failed half-way too): every machine of this test's library is turned off and
+    // deleted — the machine and any copy made of it
+    for m in lib.list() {
+        if qemu::is_running(&lib, &m.id) {
+            let _ = qemu::kill(&lib, &m.id);
+        }
+        let _ = lib.delete(&m.id);
+    }
+    r
+}
+
+/// This computer's own IPv4 addresses (not loopback) and its default gateway (the home router).
+fn host_lan() -> (Vec<String>, Option<String>) {
+    let run = |a: &[&str]| std::process::Command::new("ip").args(a).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let addrs = run(&["-o", "-4", "addr", "show", "scope", "global"])
+        .lines()
+        .filter_map(|l| l.split_whitespace().skip_while(|w| *w != "inet").nth(1).and_then(|a| a.split('/').next()).map(String::from))
+        .collect();
+    let gw = run(&["route", "show", "default"]).split_whitespace().skip_while(|w| *w != "via").nth(1).map(String::from);
+    (addrs, gw)
+}
+
+fn network_steps(lib: &Library, host: &Host, id: &str, port: u16) -> Result<(), String> {
+    use crate::model::NetworkMode;
+    use crate::settings::{apply, Setting as S};
+    let check = |name: &str, ok: bool, detail: String| step(name, if ok { Ok(detail) } else { Err(detail) });
+    let (addrs, gw) = host_lan();
+    step("this computer", Ok(format!("{} · gateway {}", addrs.join(", "), gw.clone().unwrap_or_default())))?;
+    // what the machine tries: this computer as the machine sees it (10.0.2.2 = this computer's 127.0.0.1), each
+    // address of this computer, the router, cloud metadata, a private range and 0.0.0.0
+    let mut local: Vec<String> = vec![format!("http://10.0.2.2:{port}/")];
+    local.extend(addrs.iter().map(|a| format!("http://{a}:{port}/")));
+    // (0.0.0.0 never leaves the guest; it is here in case a guest routes it out)
+    let others: Vec<String> = gw
+        .iter()
+        .map(|g| format!("http://{g}/"))
+        .chain(["http://169.254.169.254/".to_string(), "http://10.0.0.1/".to_string(), format!("http://0.0.0.0:{port}/")])
+        .collect();
+    let fetch = |url: &str| -> Result<String, String> {
+        guest(lib, id, &format!("timeout 8 wget -q -T 6 -O - '{url}' 2>&1; echo \" rc=$?\"")).map(|(_, o)| o)
+    };
+    let reached = |out: &str| out.contains("kalango") || out.contains("server returned error") || out.contains("refused");
+    let internet = |what: &str| -> Result<(), String> {
+        let out = fetch("https://example.com/")?;
+        check(&format!("{what}: the internet answers (DNS + HTTPS)"), out.contains("Example Domain"), out.chars().take(80).collect())
+    };
+
+    // 1. NAT: the control
+    qemu::start(lib, &lib.load(id)?, host, Default::default())?;
+    step("guest agent (NAT)", alpine_agent(lib, id).map(|_| String::new()))?;
+    for u in &local {
+        let out = fetch(u)?;
+        check(&format!("NAT reaches {u}"), reached(&out), out.chars().take(80).collect())?;
+    }
+    internet("NAT")?;
+    let tag = lib.load(id)?.next_snapshot_tag();
+    let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
+    check("snapshot with memory", mem, String::new())?;
+    let mut mm = lib.load(id)?;
+    mm.snapshots.push(Snapshot { tag: tag.clone(), name: "rede".into(), parent: None, created: crate::model::now(), with_memory: true, description: String::new() });
+    lib.save(&mm)?;
+    qemu::kill(lib, id)?;
+
+    // 2. internet only: the same snapshot, the guard in QEMU
+    apply(lib, host, id, S::Network(NetworkMode::InternetOnly))?;
+    let t0 = Instant::now();
+    qemu::snapshot_load(lib, &lib.load(id)?, host, &tag, true)?;
+    step("snapshot loads with internet only", Ok(format!("{} ms", t0.elapsed().as_millis())))?;
+    let pid = qemu::running_pid(lib, id).ok_or("not running")?;
+    let file = qemu::run_paths(lib, id).dir.join("netguard.so");
+    let ino = { use std::os::unix::fs::MetadataExt; std::fs::metadata(&file).map(|m| m.ino()).unwrap_or(0) };
+    check("the guard is in QEMU (same file, same bytes)", crate::guard::loaded(pid, &file, ino, host.netguard.unwrap()), pid.to_string())?;
+    for u in local.iter().chain(&others) {
+        let out = fetch(u)?;
+        check(&format!("internet only refuses {u}"), !reached(&out) && out.contains("unreachable"), out.chars().take(80).collect())?;
+    }
+    internet("internet only")?;
+    let log = std::fs::read_to_string(qemu::run_paths(lib, id).dir.join("rede-bloqueada.log")).unwrap_or_default();
+    check("refusals are logged", log.lines().count() >= local.len(), format!("{} lines", log.lines().count()))?;
+    qemu::kill(lib, id)?;
+
+    // 3. no network: the same snapshot, the cable unplugged and QEMU's network restricted
+    apply(lib, host, id, S::Network(NetworkMode::None))?;
+    qemu::snapshot_load(lib, &lib.load(id)?, host, &tag, true)?;
+    let (_, carrier) = guest(lib, id, "cat /sys/class/net/eth0/carrier")?;
+    check("no network: no carrier", carrier == "0", carrier)?;
+    let _ = guest(lib, id, "ip link set eth0 up; udhcpc -i eth0 -q -n -t 2 >/dev/null 2>&1");
+    for u in local.iter().chain(["https://example.com/".to_string()].iter()) {
+        let out = fetch(u)?;
+        check(&format!("no network refuses {u}"), !reached(&out) && !out.contains("Example Domain"), out.chars().take(80).collect())?;
+    }
+    qemu::kill(lib, id)?;
+
+    // 4. "no network" stays after a cold restart (it is the machine's own setting, not only the cable of a session)
+    qemu::start(lib, &lib.load(id)?, host, Default::default())?;
+    let cl = cmdline(lib, id);
+    check("no network after a cold restart: restricted", cl.contains("restrict=on") && lib.load(id)?.network == NetworkMode::None, String::new())?;
+    qemu::kill(lib, id)?;
+
+    // 5. fail closed: a guard that does not load into QEMU (here a file that is not a library: the loader skips it and
+    // QEMU starts anyway) turns the machine off, and no guard at all does not start it
+    apply(lib, host, id, S::Network(NetworkMode::InternetOnly))?;
+    let mut h = host.clone();
+    h.netguard = Some(b"not a library");
+    let r = qemu::start(lib, &lib.load(id)?, &h, Default::default());
+    check("a guard that does not load turns the machine off", r.is_err() && !qemu::is_running(lib, id), format!("{r:?}"))?;
+    h.netguard = None;
+    let r = qemu::start(lib, &lib.load(id)?, &h, Default::default());
+    check("no guard: the machine does not start", r.is_err() && !qemu::is_running(lib, id), format!("{r:?}"))?;
+
+    // 6. a template whose sound card has the microphone, with a snapshot with memory: its sandbox copy (no
+    // microphone: another sound card) cannot take that memory, so it boots from the snapshot's disk — and runs
+    apply(lib, host, id, S::Network(NetworkMode::Nat))?;
+    apply(lib, host, id, S::Sound(true))?;
+    apply(lib, host, id, S::Microphone(true))?;
+    qemu::start(lib, &lib.load(id)?, host, Default::default())?;
+    // (the guest booted: a snapshot of a machine still in its firmware is not what a template is)
+    let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
+    step("template with microphone boots", wait_screen(&s, Duration::from_secs(60)))?;
+    s.sender.close();
+    std::thread::sleep(Duration::from_secs(8));
+    let tag = lib.load(id)?.next_snapshot_tag();
+    let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
+    let mut mm = lib.load(id)?;
+    mm.snapshots.push(Snapshot { tag: tag.clone(), name: "com microfone".into(), parent: None, created: crate::model::now(), with_memory: mem, description: String::new() });
+    lib.save(&mm)?;
+    qemu::kill(lib, id)?;
+    check("template with microphone: snapshot with memory", mem && qemu::cmdline_of(&lib.load(id)?, lib, host).contains("hda-duplex"), String::new())?;
+    let made = crate::tools::run(lib, "vm.clonar", &serde_json::json!({"id": id, "snapshot": tag}))?;
+    let copy = made.value["id"].as_str().unwrap_or("").to_string();
+    let running = qemu::is_running(lib, &copy);
+    let line = cmdline(lib, &copy);
+    check(
+        "its copy boots from the disk, without the microphone",
+        made.value["ligada"] == true && made.value["com_memoria"] == false && running && !line.contains("hda-duplex"),
+        made.value.to_string(),
+    )?;
+    let _ = qemu::kill(lib, &copy);
+    let _ = lib.delete(&copy);
+
+    // 7. a snapshot with memory taken by an older VirtualDesk without a sound card (this computer had no audio server
+    // then) and no record of it: the machine has sound now, and the snapshot still loads (each card is tried)
+    apply(lib, host, id, S::Microphone(false))?;
+    let m7 = lib.load(id)?;
+    qemu::start(lib, &m7, host, qemu::StartOptions { paused: false, sound_card: Some(qemu::SoundCard::None) })?;
+    let s = vnc::connect(&qemu::run_paths(lib, id).vnc)?;
+    step("it boots", wait_screen(&s, Duration::from_secs(60)))?;
+    s.sender.close();
+    std::thread::sleep(Duration::from_secs(8));
+    let tag7 = m7.next_snapshot_tag();
+    check("old-style snapshot (no sound card)", qemu::snapshot_save(lib, &m7, &tag7)?, String::new())?;
+    qemu::kill(lib, id)?;
+    let _ = std::fs::remove_file(lib.dir(id).join("placas-de-som.json"));
+    let t0 = Instant::now();
+    let r = qemu::snapshot_load(lib, &lib.load(id)?, host, &tag7, true);
+    let card = std::fs::read_to_string(qemu::run_paths(lib, id).dir.join("placa-de-som")).unwrap_or_default();
+    check(
+        "it loads with the card it was taken with, found by trying",
+        r.is_ok() && qemu::is_running(lib, id) && card == qemu::SoundCard::None.word(),
+        format!("{r:?} · {card} · {} ms", t0.elapsed().as_millis()),
+    )?;
+    check("and that card is now recorded", qemu::recorded_card(lib, id, &tag7) == Some(qemu::SoundCard::None), String::new())?;
+    // the same for a saved state ("save state and close") of an older VirtualDesk: resumed with the card that fits
+    qemu::save_state_and_close(lib, &lib.load(id)?)?;
+    let mut ms = lib.load(id)?;
+    ms.saved_state = true;
+    lib.save(&ms)?;
+    let _ = std::fs::remove_file(lib.dir(id).join("placas-de-som.json"));
+    let notes = qemu::start_or_resume(lib, &lib.load(id)?, host)?;
+    let card = std::fs::read_to_string(qemu::run_paths(lib, id).dir.join("placa-de-som")).unwrap_or_default();
+    check("an older saved state resumes with the card it was saved with", notes.is_empty() && card == qemu::SoundCard::None.word(), format!("{notes:?} · {card}"))?;
+    qemu::kill(lib, id)?;
+    println!("all network modes checked");
+    Ok(())
+}
+
+/// `kalango-virtualdesk --testar-baixar <pasta>`: the download of a free system, as the "Sistemas para baixar" page
+/// does it (catalog::resolve, then catalog::Download into `<pasta>`): first from a stand-in server on this computer
+/// (a good file is kept; a file that does not match the SHA-256 is deleted), then Alpine "virt" (about 70 MB) from its
+/// official server, checked against the published SHA-256.
+pub fn downloads(dir: &Path) -> Result<(), String> {
+    use crate::catalog;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    // the stand-in: one file, HEAD and GET
+    let body: Vec<u8> = (0..1_048_576u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let src = dir.join("origem.iso");
+    std::fs::write(&src, &body).map_err(|e| e.to_string())?;
+    let good = catalog::sha256_file(&src)?;
+    let size = body.len() as u64;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let url = format!("http://{}/imagem.iso", server.local_addr().map_err(|e| e.to_string())?);
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        for c in server.incoming().flatten() {
+            let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = r.read_line(&mut first);
+            let mut l = String::new();
+            while r.read_line(&mut l).map(|n| n > 2).unwrap_or(false) {
+                l.clear();
+            }
+            let mut w = c;
+            let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            if first.starts_with("GET") {
+                let _ = w.write_all(&body);
+            }
+        }
+    });
+    let wait = |mut d: catalog::Download| -> Result<std::path::PathBuf, String> {
+        let t0 = Instant::now();
+        loop {
+            if let Some(r) = d.poll() {
+                return r;
+            }
+            if t0.elapsed() > Duration::from_secs(600) {
+                d.cancel();
+                return Err("took more than 10 minutes".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let d = catalog::Download::start(&url, &dir.join("boa.iso"), &good)?;
+    step("stand-in: size known before", if d.total == size { Ok(d.total.to_string()) } else { Err(d.total.to_string()) })?;
+    let p = wait(d)?;
+    step("stand-in: checked and kept", if p.exists() && catalog::sha256_file(&p)? == good { Ok(p.display().to_string()) } else { Err("missing".into()) })?;
+    let bad = dir.join("ruim.iso");
+    let r = wait(catalog::Download::start(&url, &bad, &"0".repeat(64))?);
+    let part_gone = !dir.join("ruim.iso.part").exists() && !bad.exists();
+    let verdict = match r {
+        Err(e) if part_gone => Ok(e),
+        other => Err(format!("{other:?}, part gone: {part_gone}")),
+    };
+    step("stand-in: a file that does not match is deleted", verdict)?;
+    // the real one, small
+    let e = catalog::CATALOG.iter().find(|e| e.id == "alpine").ok_or("no alpine in the catalog")?;
+    let t0 = Instant::now();
+    let (url, file, sha) = catalog::resolve(e)?;
+    step("Alpine: found on its server", Ok(format!("{url} · sha256 {}…", &sha[..12])))?;
+    let p = wait(catalog::Download::start(&url, &dir.join(&file), &sha)?)?;
+    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    step("Alpine: downloaded and checked", Ok(format!("{} MB in {:.1} s", size >> 20, t0.elapsed().as_secs_f64())))?;
+    println!("downloads checked");
+    Ok(())
+}
+
+/// `kalango-virtualdesk --testar-copias <pasta> <imagem.iso>`: what a sandbox copy gets of its template, on a real
+/// machine. The copy inherits no snapshot (its list is empty and its disk holds none, so going back reaches only its
+/// own), and the template's memory goes into a copy only when nothing of the person's was ever in it since the last
+/// cold boot: a person's file read through the drive marks every snapshot taken after it — even with the file
+/// ejected before the snapshot — and the copy of such a snapshot boots from its disk.
+pub fn copies(dir: &Path, iso: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = &std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let iso = &std::fs::canonicalize(iso).map_err(|e| e.to_string())?;
+    let lib = Library::at(dir.join("maquinas"));
+    let host = Host::detect(&lib);
+    let mut m = Machine::new("", "Modelo");
+    m.memory_mb = 512;
+    m.disks[0].size_gb = 1;
+    m.cdrom = Some(iso.display().to_string());
+    m.boot_cd_first = true;
+    m.sound = false;
+    // (the guest agent comes from the internet; the copies have no network)
+    m.clipboard = false;
+    let m = lib.create(m)?;
+    let id = m.id.clone();
+    // a file of the person's (made up), which the machine will read through its drive
+    let secret = dir.join("senhas.txt");
+    // (a drive reads whole 2 KB sectors: a few of them)
+    std::fs::write(&secret, "SEGREDO-DE-TESTE-4821\n".repeat(512)).map_err(|e| e.to_string())?;
+    let r = copies_steps(&lib, &host, &id, iso, &secret).inspect_err(|e| println!("FAIL {e}"));
+    for m in lib.list() {
+        if qemu::is_running(&lib, &m.id) {
+            let _ = qemu::kill(&lib, &m.id);
+        }
+        let _ = lib.delete(&m.id);
+    }
+    r
+}
+
+fn copies_steps(lib: &Library, host: &Host, id: &str, iso: &Path, secret: &Path) -> Result<(), String> {
+    use crate::settings::{apply, Setting as S};
+    let check = |name: &str, ok: bool, detail: String| step(name, if ok { Ok(detail) } else { Err(detail) });
+    let take = |name: &str| -> Result<String, String> {
+        let tag = lib.load(id)?.next_snapshot_tag();
+        let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
+        let mut mm = lib.load(id)?;
+        mm.snapshots.push(Snapshot { tag: tag.clone(), name: name.into(), parent: None, created: crate::model::now(), with_memory: mem, description: String::new() });
+        lib.save(&mm)?;
+        Ok(tag)
+    };
+    // a cold boot with the system's disc image: clean
+    qemu::start(lib, &lib.load(id)?, host, Default::default())?;
+    step("guest agent", alpine_agent(lib, id).map(|_| String::new()))?;
+    check("a cold boot with a disc image is clean", !crate::taint::now(lib, id), String::new())?;
+    let clean = take("limpo")?;
+    check("its snapshot is clean", !crate::taint::tainted(lib, id, &clean), clean.clone())?;
+    // the person's file in the drive, read by the machine, then ejected before the snapshot
+    apply(lib, host, id, S::Cdrom(Some(secret.display().to_string())))?;
+    let (_, read) = guest(lib, id, "for i in 1 2 3 4 5 6; do head -c 64 /dev/sr0 2>/dev/null | grep -q SEGREDO && break; sleep 1; done; head -c 64 /dev/sr0")?;
+    check("the machine read the file through its drive", read.contains("SEGREDO-DE-TESTE-4821"), read.chars().take(40).collect())?;
+    apply(lib, host, id, S::Cdrom(None))?;
+    check("ejected: still marked (it was read)", crate::taint::now(lib, id), String::new())?;
+    let marked = take("depois do arquivo")?;
+    check("the snapshot taken after it is marked", crate::taint::tainted(lib, id, &marked), marked.clone())?;
+    // the template, off; the drive back to the system's image
+    qemu::kill(lib, id)?;
+    let mut t = lib.load(id)?;
+    t.template = true;
+    t.cdrom = Some(iso.display().to_string());
+    lib.save(&t)?;
+    let no_snapshots_in = |c: &str| -> Result<(), String> {
+        let cm = lib.load(c)?;
+        let on_disk: Vec<String> = cm.disks.iter().flat_map(|d| qemu::disk_snapshots(&lib.disk_path(&cm, d))).collect();
+        check(&format!("{c}: no snapshot in its list nor its disk"), cm.snapshots.is_empty() && on_disk.is_empty(), format!("{:?} {on_disk:?}", cm.snapshots.iter().map(|s| &s.tag).collect::<Vec<_>>()))?;
+        for tag in [&clean, &marked] {
+            let back = crate::tools::run(lib, "vm.snapshot", &serde_json::json!({"id": c, "acao": "voltar", "tag": tag}));
+            check(&format!("{c}: going back to the template's {tag} is impossible"), back.is_err(), back.err().unwrap_or_default())?;
+        }
+        Ok(())
+    };
+    // the marked snapshot: the copy boots from its disk, never with that memory
+    let made = crate::tools::run(lib, "vm.clonar", &serde_json::json!({"id": id, "snapshot": marked, "rede": "nenhuma"}))?;
+    let c1 = made.value["id"].as_str().unwrap_or("").to_string();
+    check("copy of the marked snapshot: boots from disk", made.value["com_memoria"] == serde_json::json!(false), made.value.to_string())?;
+    no_snapshots_in(&c1)?;
+    qemu::kill(lib, &c1)?;
+    let _ = lib.delete(&c1);
+    // the clean snapshot: the memory loads, the drive is empty, and the snapshot is gone from the copy's disk
+    let made = crate::tools::run(lib, "vm.clonar", &serde_json::json!({"id": id, "snapshot": clean, "rede": "nenhuma"}))?;
+    let c2 = made.value["id"].as_str().unwrap_or("").to_string();
+    check("copy of the clean snapshot: loads its memory", made.value["com_memoria"] == serde_json::json!(true), made.value.to_string())?;
+    let (code, out) = guest(lib, &c2, "head -c 64 /dev/sr0 2>&1; echo")?;
+    check("the copy's drive is empty", !out.contains("SEGREDO") && !out.contains("CD001"), format!("{code} {}", out.trim().chars().take(60).collect::<String>()))?;
+    no_snapshots_in(&c2)?;
+    // a snapshot the copy takes itself: it can go back to that one
+    let own = take_on(lib, &c2)?;
+    let back = crate::tools::run(lib, "vm.snapshot", &serde_json::json!({"id": c2, "acao": "voltar", "tag": own}));
+    check("the copy goes back to its own snapshot", back.is_ok(), back.err().unwrap_or_default())?;
+    qemu::kill(lib, &c2)?;
+    let _ = lib.delete(&c2);
+    // a snapshot with no mark (an older version's) counts as marked
+    let mut v: serde_json::Value = std::fs::read(lib.dir(id).join("memoria-com-dados.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    v["snapshots"].as_object_mut().map(|o| o.remove(&clean));
+    std::fs::write(lib.dir(id).join("memoria-com-dados.json"), v.to_string()).map_err(|e| e.to_string())?;
+    let made = crate::tools::run(lib, "vm.clonar", &serde_json::json!({"id": id, "snapshot": clean, "rede": "nenhuma"}))?;
+    let c3 = made.value["id"].as_str().unwrap_or("").to_string();
+    check("an unmarked (older) snapshot: boots from disk", made.value["com_memoria"] == serde_json::json!(false), made.value.to_string())?;
+    qemu::kill(lib, &c3)?;
+    let _ = lib.delete(&c3);
+    println!("copies checked");
+    Ok(())
+}
+
+fn take_on(lib: &Library, id: &str) -> Result<String, String> {
+    let tag = lib.load(id)?.next_snapshot_tag();
+    let mem = qemu::snapshot_save(lib, &lib.load(id)?, &tag)?;
+    let mut mm = lib.load(id)?;
+    mm.snapshots.push(Snapshot { tag: tag.clone(), name: "da cópia".into(), parent: None, created: crate::model::now(), with_memory: mem, description: String::new() });
+    lib.save(&mm)?;
+    Ok(tag)
+}
+
+/// `kalango-virtualdesk --preparar-modelo <pasta-das-maquinas> <id>`: (test helper) makes a live Alpine machine a
+/// clean sandbox template: its snapshots are dropped, it boots cold from its disc image, its guest agent starts, and
+/// one snapshot with memory ("base limpa", clean by taint.rs) is taken.
+pub fn prepare_template(dir: &Path, id: &str) -> Result<(), String> {
+    let lib = Library::at(dir);
+    let host = Host::detect(&lib);
+    if qemu::is_running(&lib, id) {
+        qemu::kill(&lib, id)?;
+    }
+    let mut m = lib.load(id)?;
+    for d in &m.disks {
+        for tag in qemu::disk_snapshots(&lib.disk_path(&m, d)) {
+            qemu::delete_disk_snapshot(&lib.disk_path(&m, d), &tag)?;
+        }
+    }
+    m.snapshots.clear();
+    m.current_snapshot = None;
+    m.saved_state = false;
+    // (marking it a template is the person's choice — and what tests check: left as it was)
+    // a template's memory goes into copies only with nothing of the person's attached: no clipboard, no shared
+    // folder, no USB device, no microphone (taint.rs)
+    m.clipboard = false;
+    m.microphone = false;
+    m.shared.clear();
+    m.usb.clear();
+    lib.save(&m)?;
+    let _ = std::fs::remove_file(lib.dir(id).join("memoria-com-dados.json"));
+    let _ = std::fs::remove_file(lib.dir(id).join("discos-dos-snapshots.json"));
+    qemu::start(&lib, &m, &host, Default::default())?;
+    let r = alpine_agent(&lib, id).and_then(|_| {
+        if crate::taint::now(&lib, id) {
+            return Err("the template's memory is marked (something of the person's is attached)".into());
+        }
+        let tag = lib.load(id)?.next_snapshot_tag();
+        let mem = qemu::snapshot_save(&lib, &lib.load(id)?, &tag)?;
+        let mut mm = lib.load(id)?;
+        mm.snapshots.push(Snapshot { tag: tag.clone(), name: "base limpa".into(), parent: None, created: crate::model::now(), with_memory: mem, description: String::new() });
+        lib.save(&mm)?;
+        println!("template {id}: snapshot {tag} (memory {mem}, clean)");
+        Ok(())
+    });
+    let _ = qemu::kill(&lib, id);
     r
 }

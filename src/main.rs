@@ -2,8 +2,11 @@
 #![allow(clippy::type_complexity)]
 
 mod agent;
+mod caller;
 mod catalog;
 mod gpu;
+mod guard;
+mod netconf;
 mod guest;
 mod gui;
 mod i18n;
@@ -16,11 +19,27 @@ mod qemu;
 mod qmp;
 mod selftest;
 mod settings;
+mod taint;
 mod tools;
 mod vnc;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    // run by an agent around kalangod (inside the agents' slice): only reading; machines change through kalangod's
+    // vm.* tools, with their approvals (see caller.rs)
+    if caller::in_agents_slice() {
+        let rest = args.get(2..).unwrap_or_default();
+        if args.get(1).map(String::as_str) == Some("ferramenta") && caller::read_only_call(rest) {
+            return tools::cli(rest);
+        }
+        let why = i18n::tr("Agents use virtual machines through kalangod's vm.* tools (with their approvals), not by running Kalango VirtualDesk.");
+        if args.get(1).map(String::as_str) == Some("ferramenta") {
+            println!("{}", serde_json::json!({ "erro": why }));
+        } else {
+            eprintln!("{why}");
+        }
+        return std::process::ExitCode::FAILURE;
+    }
     if args.get(1).map(String::as_str) == Some("ferramenta") {
         return tools::cli(&args[2..]);
     }
@@ -46,6 +65,40 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // where the machines and the agents' rules live (from the passwd home; for checks and support)
+    if args.get(1).map(String::as_str) == Some("--pastas") {
+        println!(
+            "{}",
+            serde_json::json!({
+                "maquinas": library::Library::open_default().root,
+                "configuracao": library::kalango_config_dir().join("virtualdesk"),
+            })
+        );
+        return std::process::ExitCode::SUCCESS;
+    }
+    if args.get(1).map(String::as_str) == Some("--testar-copias") {
+        let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --testar-copias <pasta> <imagem.iso>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::copies(std::path::Path::new(dir), std::path::Path::new(iso)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
+    if args.get(1).map(String::as_str) == Some("--preparar-modelo") {
+        let (Some(dir), Some(id)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --preparar-modelo <pasta-das-maquinas> <id>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::prepare_template(std::path::Path::new(dir), id) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if args.get(1).map(String::as_str) == Some("--testar-gpu") {
         let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
             eprintln!("uso: kalango-virtualdesk --testar-gpu <pasta> <imagem.iso>");
@@ -62,6 +115,29 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         };
         return match selftest::settings(std::path::Path::new(dir), std::path::Path::new(iso)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
+    if args.get(1).map(String::as_str) == Some("--testar-baixar") {
+        let Some(dir) = args.get(2) else {
+            eprintln!("uso: kalango-virtualdesk --testar-baixar <pasta>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::downloads(std::path::Path::new(dir)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                println!("FAIL {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if args.get(1).map(String::as_str) == Some("--testar-rede") {
+        let (Some(dir), Some(iso)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: kalango-virtualdesk --testar-rede <pasta> <imagem.iso>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match selftest::network(std::path::Path::new(dir), std::path::Path::new(iso)) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(_) => std::process::ExitCode::FAILURE,
         };

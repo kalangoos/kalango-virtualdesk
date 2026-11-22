@@ -186,3 +186,71 @@ def when_chip(parent, x, y, kind, extra=""):
     """How a setting takes effect: 'na hora' (live), 'ao religar' (next boot) or 'indisponível' (with the reason)."""
     t, col = WHEN[kind]
     return chip(parent, x, y, t + (f" · {extra}" if extra else ""), col, 0.16 if col != "muted" else 0.08)
+
+
+# the settings' side list as the app has it (src/gui/settings.rs SECTIONS), Tela included
+APP_SECTIONS = [("info", "Geral"), ("cpu", "Processador e memória"), ("disk", "Discos"), ("display", "Tela"), ("layers", "Vídeo e GPU"),
+                ("power", "Inicialização"), ("network", "Rede"), ("usb", "USB"), ("folder", "Pastas compartilhadas"),
+                ("clip", "Área de transferência"), ("volume", "Som e câmera"), ("snapshot", "Snapshots")]
+
+
+def app_side(screen, active):
+    """Replaces a settings screen's side list ("Seções") by the app's sections, with `active` selected."""
+    def find_side(n):
+        for c in n.get("children", []):
+            if c.get("name") == "Seções":
+                return c, n
+            r = find_side(c)
+            if r:
+                return r
+        return None
+    old, parent = find_side(children(screen, 6))
+    x, y = old["x"], old["y"]
+    cmd("edit.delete", {"ids": [old["id"]]})
+    S = frame(parent["id"], x, y, 260, 12 * 42, "Seções")
+    for i, (g, lab) in enumerate(APP_SECTIONS):
+        it = inst("side_item_sel" if lab == active else "side_item", S, 0, i * 42, {"Rótulo": lab}, w=260)
+        cmd("component.detach", {"ids": [it]})
+        for v in children(it, 1)["children"]:
+            if v["type"] == "VECTOR":
+                cmd("edit.delete", {"ids": [v["id"]]})
+        ic = icon(it, g, 6, 7, "text" if lab == active else "muted")
+        cmd("node.reparent", {"ids": [ic], "parent": it, "index": 0})
+    return S
+
+
+# the settings' group and row (as s05_ajustes.py draws them), for the screens built from copies
+def settings_group(c, x, y, w, h, title):
+    g = frame(c, x, y, w, h, f"Grupo · {title}", fill="surface", radius=6, stroke="border")
+    caps(g, 16, 14, title)
+    return g
+
+
+def settings_row(g, y, w, a, b=None, ctl=None, value=None, sep=True, glyph=None, when=None, why=""):
+    tx = 16
+    if glyph:
+        icon(g, glyph, 12, y + (8 if b else 2), "muted")
+        tx = 44
+    tt = text(g, tx, y + 2, a, 13, 500)
+    if when:
+        tw0 = children(tt, 0)["width"]
+        when_chip(g, tx + tw0 + 8, y + 1, when, why)
+    if b:
+        text(g, tx, y + 21, b, 11, 400, "muted")
+    if ctl == "on" or ctl == "off":
+        inst("switch_on" if ctl == "on" else "switch_off", g, w - 16 - 40, y + (8 if b else 0))
+    elif ctl == "select":
+        s = inst("select", g, w - 16 - 240, y + (4 if b else -6), {"Valor": value})
+        _ = s
+    elif ctl == "value":
+        t = text(g, 0, y + (10 if b else 2), value, 12, 500, "text2")
+        tw = children(t, 0)["width"]
+        cmd("node.set", {"ids": [t], "x": w - 16 - tw})
+    elif ctl and ctl.startswith("btn:"):
+        bb = button(g, 0, y + (4 if b else -6), ctl[4:], "secondary")
+        bw = children(bb, 0)["width"]
+        cmd("node.set", {"ids": [bb], "x": w - 16 - bw})
+    if sep:
+        frame(g, 16, y + (52 if b else 34), w - 32, 1, "linha", fill="border")
+
+

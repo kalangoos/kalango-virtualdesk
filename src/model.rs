@@ -31,11 +31,45 @@ pub enum GpuMode {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkMode {
-    /// The machine reaches the internet through this computer (QEMU's user-mode network).
+    /// The machine reaches the internet through this computer (QEMU's user-mode network), and with it everything this
+    /// computer reaches: the home network and this computer's own services.
     #[default]
     Nat,
-    /// No network card at all.
+    /// The internet only: the same user-mode network, with the home network, this computer and the special ranges
+    /// refused inside QEMU (`kalango-netguard`). The default for sandbox copies.
+    InternetOnly,
+    /// No network: the card stays (so a snapshot with memory taken with any mode still loads) but its cable is
+    /// unplugged and QEMU's network is restricted to the machine itself.
     None,
+}
+
+impl NetworkMode {
+    /// The word agents use (`vm.*` tools): "nat" (or "casa"), "internet", "nenhuma".
+    pub fn word(self) -> &'static str {
+        match self {
+            NetworkMode::Nat => "nat",
+            NetworkMode::InternetOnly => "internet",
+            NetworkMode::None => "nenhuma",
+        }
+    }
+
+    pub fn from_word(w: &str) -> Option<NetworkMode> {
+        match w {
+            "nat" | "casa" => Some(NetworkMode::Nat),
+            "internet" => Some(NetworkMode::InternetOnly),
+            "nenhuma" => Some(NetworkMode::None),
+            _ => None,
+        }
+    }
+
+    /// How open it is (to tell loosening from tightening).
+    pub fn openness(self) -> u8 {
+        match self {
+            NetworkMode::None => 0,
+            NetworkMode::InternetOnly => 1,
+            NetworkMode::Nat => 2,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -167,6 +201,10 @@ pub struct Machine {
     /// and the agents platform deletes it when the run ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_of: Option<String>,
+    /// The person marked it as a template for sandboxes (Settings › General): agents may copy it (asked the first
+    /// time); copying any other machine asks every time.
+    #[serde(default)]
+    pub template: bool,
     #[serde(default)]
     pub apps: Vec<GuestApp>,
     #[serde(default)]
@@ -209,6 +247,7 @@ impl Machine {
             current_snapshot: None,
             saved_state: false,
             sandbox_of: None,
+            template: false,
             apps: vec![],
             created: now(),
             last_run: None,

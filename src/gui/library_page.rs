@@ -313,13 +313,10 @@ fn counts(ui: &Ui) -> (usize, usize, usize, usize) {
 }
 
 fn matches(ui: &Ui, f: Filter, id: &str) -> bool {
-    match (f, ui.state(id)) {
-        (Filter::All, _) => true,
-        (Filter::Running, RunState::Running | RunState::Busy) => true,
-        (Filter::Paused, RunState::Paused) => true,
-        (Filter::Off, RunState::Off) => true,
-        _ => false,
-    }
+    matches!(
+        (f, ui.state(id)),
+        (Filter::All, _) | (Filter::Running, RunState::Running | RunState::Busy) | (Filter::Paused, RunState::Paused) | (Filter::Off, RunState::Off)
+    )
 }
 
 fn rebuild_filters(ui: &Rc<Ui>, pg: &Rc<Page>) {
@@ -935,6 +932,7 @@ fn build_detail(ui: &Rc<Ui>, pg: &Rc<Page>) {
             match m.network {
                 crate::model::NetworkMode::Nat if m.forwards.is_empty() => tr("NAT").to_string(),
                 crate::model::NetworkMode::Nat => trf("NAT · {n} ports", &[("n", m.forwards.len().to_string())]),
+                crate::model::NetworkMode::InternetOnly => tr("Internet only").to_string(),
                 crate::model::NetworkMode::None => tr("No network").to_string(),
             },
             "net",

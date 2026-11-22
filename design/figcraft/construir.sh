@@ -25,8 +25,10 @@ python3 s10_novos.py agente_biblioteca 4320 9870
 python3 s10_novos.py agente_janela 0 11270
 python3 s10_novos.py agente_sugestoes 2160 11270
 python3 s10_novos.py mcp_aprovacao 4320 11270
-python3 s10_novos.py mcp_permissoes 0 12670
 python3 s09_claro.py
 python3 s11_redesenho.py apps 2160 14070
 python3 s11_redesenho.py desempenho 4320 14070
 python3 s11_redesenho.py claro
+python3 s12_rede.py 4320 15470
+python3 s13_modelo.py 2160 16870
+python3 s14_copias.py 0 18270

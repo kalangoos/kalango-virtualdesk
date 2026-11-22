@@ -442,6 +442,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kalango-netguard"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "kalango-virtualdesk"
 version = "0.1.0"
 dependencies = [

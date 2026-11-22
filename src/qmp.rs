@@ -12,15 +12,32 @@ pub struct Qmp {
     r: BufReader<UnixStream>,
     /// Events seen while waiting for answers (SHUTDOWN, STOP, RESUME, JOB_STATUS_CHANGE…).
     pub events: Vec<Value>,
+    /// What came of a line before a wait ran out (kept for the next read).
+    pending: String,
+    /// Waiting on a QEMU that is still working: its process, since when, for how long at most, and its processor time
+    /// at the last look.
+    patience: Option<(i32, std::time::Instant, Duration, u64)>,
+}
+
+/// A process's processor time so far (its threads together, clock ticks), from /proc.
+pub fn cpu_ticks(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
 }
 
 impl Qmp {
     /// Connects, reads the greeting and enters command mode.
     pub fn connect(path: &Path) -> Result<Qmp, String> {
+        Qmp::connect_within(path, Duration::from_secs(10))
+    }
+
+    /// As `connect`, waiting at most `wait` for each answer (a QEMU that hangs does not hang the caller).
+    pub fn connect_within(path: &Path, wait: Duration) -> Result<Qmp, String> {
         let s = UnixStream::connect(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        s.set_read_timeout(Some(wait)).ok();
         let w = s.try_clone().map_err(|e| e.to_string())?;
-        let mut q = Qmp { w, r: BufReader::new(s), events: vec![] };
+        let mut q = Qmp { w, r: BufReader::new(s), events: vec![], pending: String::new(), patience: None };
         let greet = q.read()?;
         if greet.get("QMP").is_none() {
             return Err(format!("unexpected QMP greeting: {greet}"));
@@ -29,12 +46,35 @@ impl Qmp {
         Ok(q)
     }
 
-    fn read(&mut self) -> Result<Value, String> {
-        let mut line = String::new();
-        let n = self.r.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("QMP closed".into());
+    /// From now on, a wait that runs out is not the end while QEMU (`pid`) keeps working — its processor time moves —
+    /// and `overall` has not passed: a loaded computer, or a big machine's memory going to the disk, makes it slow, not
+    /// stuck. A QEMU that stopped moving (stuck in its main loop) ends the wait after one silent period.
+    pub fn patient(&mut self, pid: i32, overall: Duration) {
+        self.patience = Some((pid, std::time::Instant::now(), overall, cpu_ticks(pid).unwrap_or(0)));
+    }
+
+    fn keep_waiting(&mut self) -> bool {
+        let Some((pid, since, overall, last)) = self.patience else { return false };
+        let Some(now) = cpu_ticks(pid) else { return false };
+        if now > last && since.elapsed() < overall {
+            self.patience = Some((pid, since, overall, now));
+            true
+        } else {
+            false
         }
+    }
+
+    fn read(&mut self) -> Result<Value, String> {
+        loop {
+            match self.r.read_line(&mut self.pending) {
+                Ok(0) => return Err("QMP closed".into()),
+                Ok(_) if self.pending.ends_with('\n') => break,
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) && self.keep_waiting() => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let line = std::mem::take(&mut self.pending);
         serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))
     }
 
@@ -48,7 +88,8 @@ impl Qmp {
         b.push(b'\n');
         self.w.write_all(&b).map_err(|e| e.to_string())?;
         loop {
-            let v = self.read()?;
+            // a QEMU that does not answer says which command it did not answer
+            let v = self.read().map_err(|e| format!("QEMU did not answer {cmd}: {e}"))?;
             if v.get("event").is_some() {
                 self.events.push(v);
                 continue;
@@ -193,6 +234,45 @@ pub fn b64_decode(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod patience_tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_monitor_is_waited_on_while_its_process_works() {
+        // a "QEMU" that answers after 3 s of work (its processor time moves), and one that answers after 3 s asleep
+        for (work, waits) in [(true, true), (false, false)] {
+            let d = std::env::temp_dir().join(format!("kvd-qmp-{}-{work}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            let sock = d.join("q.sock");
+            let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let busy = if work { "import time\nt=time.time()\nwhile time.time()-t<6: pass" } else { "import time\ntime.sleep(6)" };
+            let py = format!("import socket\n{busy}\n");
+            let mut child = std::process::Command::new("python3").args(["-I", "-c", &py]).spawn().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                c.write_all(b"{\"QMP\": {}}\n").unwrap();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                c.write_all(b"{\"return\": {}}\n").unwrap();
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                std::thread::sleep(Duration::from_millis(3200));
+                let _ = c.write_all(b"{\"return\": {\"ok\": 1}}\n");
+            });
+            let mut q = Qmp::connect_within(&sock, Duration::from_millis(1000)).unwrap();
+            q.patient(child.id() as i32, Duration::from_secs(30));
+            let r = q.execute("query-status", None);
+            assert_eq!(r.is_ok(), waits, "work {work}: {r:?}");
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = server.join();
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 }
 
 #[cfg(test)]

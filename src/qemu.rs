@@ -3,13 +3,55 @@
 //! shut down, reset, turn off, USB and CD/DVD while running, snapshots, saved state.
 
 use crate::i18n::{tr, trf};
-use crate::library::{Host, Library, QEMU, QEMU_IMG};
+use crate::library::{qemu_bin, qemu_img_bin, Host, Library};
 use crate::model::{Firmware, Machine, NetworkMode};
 use crate::qmp::Qmp;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+/// Why an agent may not start this machine now (None: it may): it is for an agent (kalangod started this program) and
+/// the network this computer is on is one the person keeps the agents off — unless the machine has no network.
+pub fn agent_blocked(m: &Machine, for_agent: bool, blocked: &str) -> Option<String> {
+    (for_agent && !blocked.is_empty() && m.network != NetworkMode::None)
+        .then(|| trf("Agents may not use the network “{rede}” (Settings › Network), and this machine would go out through it.", &[("rede", blocked.to_string())]))
+}
+
+/// The variables that would decide what code QEMU loads (the dynamic loader's, glib's and iconv's modules): none of
+/// this program's goes along.
+pub fn loader_vars(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    keys.filter(|k| {
+        let s = k.to_string_lossy();
+        s.starts_with("LD_") || matches!(s.as_ref(), "GCONV_PATH" | "GIO_EXTRA_MODULES" | "GIO_MODULE_DIR" | "GST_PLUGIN_PATH" | "LIBGL_DRIVERS_PATH")
+    })
+    .collect()
+}
+
+/// Whether process `pid` runs exactly this program.
+pub fn same_exe(pid: i32, program: &Path) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().zip(std::fs::canonicalize(program).ok()).is_some_and(|(a, b)| a == b)
+}
+
+/// The first file of code mapped in a process (`/proc/PID/maps`) that is not in the system's folders nor one of
+/// `extra` (the guard): None when there is none.
+pub fn foreign_code(maps: &str, extra: &[PathBuf]) -> Option<String> {
+    const SYSTEM: &[&str] = &["/usr/lib/", "/usr/lib64/", "/usr/libexec/", "/usr/bin/", "/usr/local/bin/", "/lib/", "/lib64/", "/usr/share/qemu/"];
+    maps.lines().find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 6 || !f[1].contains('x') || !f[5].starts_with('/') {
+            return None;
+        }
+        let path = f[5..].join(" ");
+        let ok = SYSTEM.iter().any(|d| path.starts_with(d)) || extra.iter().any(|e| Path::new(&path) == e);
+        (!ok).then_some(path)
+    })
+}
+
+/// Why an "internet only" machine does not start without its guard.
+fn no_guard() -> String {
+    tr("The machine's network is “internet only”, but the part of Kalango VirtualDesk that keeps it off the home network (libkalango_netguard.so) is missing. Reinstall VirtualDesk, or choose another network in the machine's settings.").to_string()
+}
 
 /// The tag of the state kept by "Save state and close".
 pub const SAVED_STATE_TAG: &str = "kvd-estado-salvo";
@@ -32,6 +74,71 @@ pub fn run_paths(lib: &Library, id: &str) -> RunPaths {
 pub struct StartOptions {
     /// Start frozen (`-S`): used to load a saved state or a snapshot with memory before running.
     pub paused: bool,
+    /// The sound card to start with, when it must be the one a snapshot was taken with (None: the machine's own).
+    pub sound_card: Option<SoundCard>,
+}
+
+/// The sound card of a running QEMU (part of the devices a snapshot with memory holds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundCard {
+    None,
+    Output,
+    Duplex,
+}
+
+impl SoundCard {
+    /// The card a machine's settings give.
+    pub fn of(m: &Machine) -> SoundCard {
+        match (m.sound, m.microphone) {
+            (false, _) => SoundCard::None,
+            (true, false) => SoundCard::Output,
+            (true, true) => SoundCard::Duplex,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            SoundCard::None => "nenhuma",
+            SoundCard::Output => "saida",
+            SoundCard::Duplex => "entrada_e_saida",
+        }
+    }
+
+    pub fn from_word(w: &str) -> Option<SoundCard> {
+        [SoundCard::None, SoundCard::Output, SoundCard::Duplex].into_iter().find(|c| c.word() == w)
+    }
+
+    /// The cards to try for a snapshot with memory whose card was not recorded (taken by an older VirtualDesk, which
+    /// left the card out when this computer had no audio server): the machine's own first, then the others.
+    pub fn candidates(m: &Machine) -> Vec<SoundCard> {
+        let own = SoundCard::of(m);
+        std::iter::once(own).chain([SoundCard::None, SoundCard::Output, SoundCard::Duplex].into_iter().filter(|c| *c != own)).collect()
+    }
+}
+
+/// The file where a machine keeps which sound card each snapshot with memory (and the saved state) was taken with.
+fn cards_file(lib: &Library, id: &str) -> PathBuf {
+    lib.dir(id).join("placas-de-som.json")
+}
+
+/// The card a snapshot was taken with, when recorded.
+pub fn recorded_card(lib: &Library, id: &str, tag: &str) -> Option<SoundCard> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(cards_file(lib, id)).ok()?).ok()?;
+    v[tag].as_str().and_then(SoundCard::from_word)
+}
+
+/// Records the card the running QEMU has for a snapshot just taken.
+fn record_card(lib: &Library, id: &str, tag: &str) {
+    let Some(card) = std::fs::read_to_string(run_paths(lib, id).dir.join("placa-de-som")).ok().and_then(|w| SoundCard::from_word(w.trim())) else { return };
+    let p = cards_file(lib, id);
+    let mut v: serde_json::Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+    v[tag] = json!(card.word());
+    let _ = std::fs::write(&p, v.to_string());
+}
+
+/// Whether a failed load is about the devices (the snapshot holds a device this start does not have, or misses one).
+fn devices_differ(e: &str) -> bool {
+    ["Unknown savevm section", "Missing section footer", "error while loading state", "while loading VM state", "section", "load of migration failed"].iter().any(|s| e.contains(s))
 }
 
 /// Which audio server the host has: PipeWire/PulseAudio (through its pulse socket) or none.
@@ -103,17 +210,21 @@ pub fn command_line(
     }
     push(&["-drive", &cd]);
     push(&["-device", &format!("ide-cd,drive=cd0,bus=ide.1,id=cdrom0{}", if cd_first { ",bootindex=1" } else { ",bootindex=3" })]);
-    // network
+    // network: the same card in every mode, so a snapshot with memory loads whatever the mode is now. What changes is
+    // what QEMU's user network lets through: everything (NAT), the internet only (kalango-netguard, loaded by
+    // `start`; forwarded ports listen on this computer only, never on the home network) or nothing (restrict=on, and
+    // the cable unplugged by `enforce_network`)
+    let mut nic = String::from("user,id=net0,model=virtio-net-pci");
     match m.network {
-        NetworkMode::Nat => {
-            let mut nic = String::from("user,id=net0,model=virtio-net-pci");
+        NetworkMode::Nat | NetworkMode::InternetOnly => {
+            let bind = if m.network == NetworkMode::InternetOnly { "127.0.0.1" } else { "" };
             for f in &m.forwards {
-                nic.push_str(&format!(",hostfwd={}::{}-:{}", if f.proto == "udp" { "udp" } else { "tcp" }, f.host, f.guest));
+                nic.push_str(&format!(",hostfwd={}:{bind}:{}-:{}", if f.proto == "udp" { "udp" } else { "tcp" }, f.host, f.guest));
             }
-            push(&["-nic", &nic]);
         }
-        NetworkMode::None => push(&["-nic", "none"]),
+        NetworkMode::None => nic.push_str(",restrict=on"),
     }
+    push(&["-nic", &nic]);
     // USB: the tablet gives an absolute pointer (the mouse goes where the window says, no capture needed)
     push(&["-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0"]);
     for (v, p) in usb_present {
@@ -174,15 +285,17 @@ pub fn command_line(
             ]);
         }
     }
-    // sound
-    if m.sound && audio != "none" {
+    // sound: the same sound card whether or not this computer has an audio server now (QEMU's "none" backend then),
+    // so a snapshot with memory taken on one start loads on another; a snapshot's own card when it is loaded
+    let card = opts.sound_card.unwrap_or(SoundCard::of(m));
+    if card != SoundCard::None {
         push(&[
             "-audiodev",
             &format!("{audio},id=snd0"),
             "-device",
             "intel-hda",
             "-device",
-            if m.microphone { "hda-duplex,audiodev=snd0" } else { "hda-output,audiodev=snd0" },
+            if card == SoundCard::Duplex { "hda-duplex,audiodev=snd0" } else { "hda-output,audiodev=snd0" },
         ]);
     }
     push(&["-device", "virtio-balloon-pci", "-object", "rng-random,filename=/dev/urandom,id=rng0", "-device", "virtio-rng-pci,rng=rng0"]);
@@ -193,6 +306,31 @@ pub fn command_line(
     }
     push(&["-daemonize", "-pidfile", &paths.pid.display().to_string()]);
     a
+}
+
+/// How long a silence of QEMU's monitor is looked at, while a snapshot or a saved state is written or read: when it
+/// runs out and QEMU's processor time moved, the wait goes on (a loaded computer, a big machine's memory); when it did
+/// not move, QEMU is stuck and the call ends with the command it did not answer. Two minutes, plus half a minute per GB.
+pub fn answer_wait(m: &Machine) -> Duration {
+    Duration::from_secs(120 + m.memory_mb / 1024 * 30)
+}
+
+/// Sets the waits of a snapshot connection: patient while QEMU works, up to the whole job's time.
+fn patient(lib: &Library, m: &Machine, q: &mut Qmp) {
+    q.set_timeout(answer_wait(m));
+    if let Some(pid) = running_pid(lib, &m.id) {
+        q.patient(pid, job_wait(m));
+    }
+}
+
+/// How long a whole snapshot job may take: ten minutes, or two per GB of memory when that is more.
+pub fn job_wait(m: &Machine) -> Duration {
+    Duration::from_secs(600.max(m.memory_mb / 1024 * 120))
+}
+
+/// The command line a machine would start with, as one string (for checks).
+pub fn cmdline_of(m: &Machine, lib: &Library, host: &Host) -> String {
+    command_line(m, lib, host, &run_paths(lib, &m.id), StartOptions::default(), &[], host_audio()).join(" ")
 }
 
 /// Commas in a path must be doubled inside a QEMU option.
@@ -267,7 +405,20 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     if host.qemu.is_none() {
         return Err(tr("QEMU is not installed on this computer (package qemu-system-x86).").into());
     }
+    if m.network == NetworkMode::InternetOnly && host.netguard.is_none() {
+        return Err(no_guard());
+    }
+    // the one place every start goes through (turning on, continuing a saved state, a snapshot with memory, a command
+    // that starts it): an agent never starts a machine with network on a network the person keeps the agents off
+    // (who calls: a call kalangod vouched for — an agent's — not a variable; and the network kept off the agents, as
+    // kalangod says now)
+    if crate::caller::vouched() {
+        if let Some(why) = agent_blocked(m, true, &crate::caller::blocked_network().unwrap_or_default()) {
+            return Err(why);
+        }
+    }
     let paths = run_paths(lib, &m.id);
+    crate::library::check_run_dir(&crate::library::runtime_base(), &paths.dir)?;
     std::fs::create_dir_all(&paths.dir).map_err(|e| e.to_string())?;
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o700));
@@ -296,7 +447,10 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
     // USB devices chosen for this machine: only the ones plugged in and that this user can open
     let present = host_usb();
     let mut usb = vec![];
-    for u in &m.usb {
+    // a sandbox copy runs code an agent chose: no device of this computer goes into it, even if listed (defence in
+    // depth; vm.clonar never lists one)
+    let wanted: &[crate::model::UsbDevice] = if m.sandbox_of.is_some() { &[] } else { &m.usb };
+    for u in wanted {
         match present.iter().find(|h| h.vendor == u.vendor && h.product == u.product) {
             Some(h) if h.writable => usb.push((u.vendor.clone(), u.product.clone())),
             Some(h) => notices.push(trf("{d}: no permission to share it (see USB in the settings).", &[("d", h.name.clone())])),
@@ -322,9 +476,37 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
     }
     let args = command_line(m, lib, host, &paths, opts, &usb, host_audio());
-    let out = Command::new(QEMU).args(&args).output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
+    let qemu_path = qemu_bin();
+    let mut cmd = Command::new(&qemu_path);
+    cmd.args(&args);
+    // nothing of this program's environment decides what code QEMU loads: no LD_* variable goes along (the guard's
+    // LD_PRELOAD is set below, by us)
+    for k in loader_vars(std::env::vars_os().map(|(k, _)| k)) {
+        cmd.env_remove(&k);
+    }
+    // "internet only": the guard (built into this program) is written into the machine's runtime folder, checked byte
+    // for byte, and goes into QEMU — or the machine does not start (never a silently open network)
+    let guard = match m.network {
+        NetworkMode::InternetOnly => {
+            let bytes = host.netguard.ok_or_else(no_guard)?;
+            let (file, ino) = crate::guard::place(&paths.dir, bytes)?;
+            cmd.env("LD_PRELOAD", &file).env("KALANGO_NETGUARD_LOG", paths.dir.join("rede-bloqueada.log"));
+            for (k, v) in crate::netconf::guard_env() {
+                cmd.env(k, v);
+            }
+            Some((file, ino, bytes))
+        }
+        _ => None,
+    };
+    // a sandbox copy's QEMU carries a mark kalangod finds in /proc, wherever its sockets are (to turn it off when this
+    // computer joins a network kept off the agents)
+    if m.sandbox_of.is_some() {
+        cmd.env("KALANGO_VD_COPIA", "1");
+    }
+    let out = cmd.output().map_err(|e| trf("QEMU did not start: {e}", &[("e", e.to_string())]))?;
     // what the machine started with: settings changed later apply at the next start (see settings::pending)
     let _ = std::fs::write(paths.dir.join("started.json"), serde_json::to_vec(m).unwrap_or_default());
+    let _ = std::fs::write(paths.dir.join("placa-de-som"), opts.sound_card.unwrap_or(SoundCard::of(m)).word());
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(explain(&err));
@@ -336,7 +518,50 @@ pub fn start(lib: &Library, m: &Machine, host: &Host, opts: StartOptions) -> Res
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let pid = running_pid(lib, &m.id);
+    if let Some((file, ino, bytes)) = &guard {
+        let loaded = pid.is_some_and(|pid| crate::guard::loaded(pid, file, *ino, bytes));
+        if !loaded {
+            let _ = kill(lib, &m.id);
+            return Err(tr("The machine was turned off: its “internet only” network could not be enforced (the guard did not load into QEMU).").into());
+        }
+    }
+    // the process is the QEMU we started, and runs only the system's code (and the guard): no other library slipped in
+    if let Some(pid) = pid {
+        let exe_ok = same_exe(pid, &qemu_path);
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        let extra: Vec<PathBuf> = guard.iter().map(|g| g.0.clone()).collect();
+        let foreign = foreign_code(&maps, &extra);
+        if !exe_ok || foreign.is_some() {
+            let _ = kill(lib, &m.id);
+            return Err(trf(
+                "The machine was turned off: its QEMU is not the system's or runs code from outside the system's folders ({f}).",
+                &[("f", foreign.unwrap_or_else(|| "exe".into()))],
+            ));
+        }
+    }
+    enforce_network(lib, m);
+    // a cold boot (a snapshot or saved state loaded next says otherwise): the memory has only what is attached now
+    crate::taint::cold_boot(lib, m);
     Ok(notices)
+}
+
+/// "No network": the cable unplugged. Again after every snapshot with memory is loaded (the link state comes back
+/// with the snapshot).
+pub fn enforce_network(lib: &Library, m: &Machine) {
+    if m.network == NetworkMode::None {
+        if let Ok(mut q) = qmp(lib, &m.id) {
+            unplug_cable(&mut q, m);
+        }
+    }
+}
+
+/// As `enforce_network`, on a QMP connection already open (QEMU serves one client at a time: a second connection
+/// would wait for the first to close).
+pub fn unplug_cable(q: &mut Qmp, m: &Machine) {
+    if m.network == NetworkMode::None {
+        let _ = q.execute("set_link", Some(json!({ "name": "net0", "up": false })));
+    }
 }
 
 /// QEMU's error in words people understand, followed by QEMU's own line.
@@ -379,15 +604,20 @@ pub fn reset(lib: &Library, id: &str) -> Result<(), String> {
 /// Turns the machine off at once (like pulling the plug), and waits for the process to go.
 pub fn kill(lib: &Library, id: &str) -> Result<(), String> {
     let pid = running_pid(lib, id);
-    let r = qmp(lib, id).and_then(|mut q| q.execute("quit", None).map(|_| ()));
+    // a QEMU that hangs (its monitor does not answer) must not hang this: two seconds for QMP
+    let r = Qmp::connect_within(&run_paths(lib, id).qmp, Duration::from_secs(2)).and_then(|mut q| q.execute("quit", None).map(|_| ()));
     if let Some(pid) = pid {
-        for i in 0..100 {
+        for i in 0..160 {
             if !Path::new(&format!("/proc/{pid}")).exists() {
                 break;
             }
+            // QMP did not get through: end it the hard way (only this exact pid, checked above); a QEMU stuck in its
+            // main loop ignores SIGTERM, so SIGKILL after that
             if i == 60 {
-                // QMP did not get through: end it the hard way (only this exact pid, checked above)
                 unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            if i == 120 {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -412,11 +642,16 @@ pub fn state(lib: &Library, id: &str) -> Option<String> {
 /// Puts an image in the CD/DVD drive (or empties it) while the machine runs.
 pub fn change_cd(lib: &Library, id: &str, iso: Option<&Path>) -> Result<(), String> {
     let mut q = qmp(lib, id)?;
+    // a file that is not a disc image: the machine may read it into memory (taint.rs)
+    if iso.is_some_and(|p| !crate::tools::is_disc_image(p)) {
+        crate::taint::mark(lib, id);
+    }
     match iso {
         Some(p) => q
             .execute(
                 "blockdev-change-medium",
-                Some(json!({ "id": "cdrom0", "filename": p.display().to_string(), "format": "raw", "read-only-mode": "read-only" })),
+                // (forced, as the eject is: a guest that locked its tray would otherwise refuse the person's change)
+                Some(json!({ "id": "cdrom0", "filename": p.display().to_string(), "format": "raw", "read-only-mode": "read-only", "force": true })),
             )
             .map(|_| ()),
         None => q.execute("eject", Some(json!({ "id": "cdrom0", "force": true }))).map(|_| ()),
@@ -428,6 +663,7 @@ pub fn usb_attach(lib: &Library, id: &str, vendor: &str, product: &str, on: bool
     let mut q = qmp(lib, id)?;
     let dev = format!("usb-{vendor}-{product}");
     if on {
+        crate::taint::mark(lib, id);
         q.execute(
             "device_add",
             Some(json!({ "driver": "usb-host", "bus": "xhci.0", "vendorid": format!("0x{vendor}"), "productid": format!("0x{product}"), "id": dev })),
@@ -440,8 +676,14 @@ pub fn usb_attach(lib: &Library, id: &str, vendor: &str, product: &str, on: bool
 
 /// Forwards a port while the machine runs (QEMU's user network takes it at once).
 pub fn hostfwd(lib: &Library, id: &str, proto: &str, host: u16, guest: u16, add: bool) -> Result<(), String> {
+    // as at start: an "internet only" machine's ports listen on this computer only; "no network" forwards nothing
+    let mode = lib.load(id).map(|m| m.network).unwrap_or_default();
+    if add && mode == NetworkMode::None {
+        return Err(tr("The machine has no network.").into());
+    }
+    let bind = if mode == NetworkMode::InternetOnly { "127.0.0.1" } else { "" };
     let mut q = qmp(lib, id)?;
-    let line = if add { format!("hostfwd_add net0 {proto}::{host}-:{guest}") } else { format!("hostfwd_remove net0 {proto}::{host}") };
+    let line = if add { format!("hostfwd_add net0 {proto}:{bind}:{host}-:{guest}") } else { format!("hostfwd_remove net0 {proto}:{bind}:{host}") };
     let out = q.execute("human-monitor-command", Some(json!({ "command-line": line })))?;
     // the monitor answers in words: removing says "… removed", a failure says what failed
     let text = out.as_str().unwrap_or("").trim().to_string();
@@ -531,6 +773,21 @@ fn vdagent_off(q: &mut Qmp, m: &Machine) -> bool {
     true
 }
 
+/// As `vdagent_off`, and whether the channel really went: a machine still in its firmware has not taken the port yet
+/// and keeps it ("unplug pending"); a snapshot then would wait on that forever (QEMU stops answering). None: it went
+/// (or there was none); Some(reason): it did not, and nothing is saved or loaded.
+fn vdagent_off_checked(q: &mut Qmp, m: &Machine) -> Result<bool, String> {
+    let off = vdagent_off(q, m);
+    if off {
+        let gone = q.execute("chardev-remove", Some(json!({ "id": "vdagent0" }))).err().is_some_and(|e| e.contains("not found"));
+        if !gone {
+            vdagent_on(q);
+            return Err(tr("The machine is still starting (its clipboard channel is busy): take or load the snapshot in a moment.").into());
+        }
+    }
+    Ok(off)
+}
+
 fn vdagent_on(q: &mut Qmp) {
     let a = q.execute(
         "chardev-add",
@@ -551,6 +808,7 @@ pub fn set_clipboard_channel(lib: &Library, id: &str, on: bool) -> Result<(), St
     let mut m = Machine::new(id, "");
     m.clipboard = true;
     if on {
+        crate::taint::mark(lib, id);
         vdagent_on(&mut q);
     } else {
         vdagent_off(&mut q, &m);
@@ -570,15 +828,19 @@ pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, Stri
     }
     if is_running(lib, &m.id) {
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(600));
+        patient(lib, m, &mut q);
         let job = format!("save-{tag}");
-        let off = vdagent_off(&mut q, m);
+        let off = vdagent_off_checked(&mut q, m)?;
         let r = q
             .execute("snapshot-save", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
-            .and_then(|_| q.wait_job(&job, Duration::from_secs(600)))
+            .and_then(|_| q.wait_job(&job, job_wait(m)))
             .map_err(explain_snapshot);
         if off {
             vdagent_on(&mut q);
+        }
+        if r.is_ok() {
+            record_card(lib, &m.id, tag);
+            crate::taint::record(lib, &m.id, tag);
         }
         r.map(|_| true)
     } else {
@@ -594,25 +856,41 @@ pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, Stri
 pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_memory: bool) -> Result<(), String> {
     let running = is_running(lib, &m.id);
     if with_memory {
-        if !running {
-            start(lib, m, host, StartOptions { paused: true })?;
+        // the devices the snapshot was taken with: its recorded sound card, or (an older snapshot) each card in turn
+        let cards = match recorded_card(lib, &m.id, tag) {
+            Some(c) => vec![c],
+            None => SoundCard::candidates(m),
+        };
+        let mut last = String::new();
+        for (i, card) in cards.iter().enumerate() {
+            let now = std::fs::read_to_string(run_paths(lib, &m.id).dir.join("placa-de-som")).ok().and_then(|w| SoundCard::from_word(w.trim()));
+            if is_running(lib, &m.id) && now != Some(*card) {
+                kill(lib, &m.id)?;
+            }
+            if !is_running(lib, &m.id) {
+                start(lib, m, host, StartOptions { paused: true, sound_card: Some(*card) })?;
+            }
+            match load_into_running(lib, m, tag) {
+                Ok(()) => {
+                    record_card(lib, &m.id, tag);
+                    crate::taint::loaded(lib, m, tag);
+                    return Ok(());
+                }
+                Err(e) if devices_differ(&e) && i + 1 < cards.len() => last = e,
+                Err(e) => {
+                    last = e;
+                    break;
+                }
+            }
         }
-        let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(600));
-        let job = format!("load-{tag}");
-        let off = vdagent_off(&mut q, m);
-        let r = q
-            .execute("snapshot-load", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
-            .and_then(|_| q.wait_job(&job, Duration::from_secs(600)))
-            .map_err(explain_snapshot);
-        if off {
-            vdagent_on(&mut q);
+        if devices_differ(&last) {
+            let _ = kill(lib, &m.id);
+            return Err(trf(
+                "This snapshot was taken with other devices and cannot be resumed with its memory ({e}). Go back to it with the machine off (its disk only), or start the machine fresh.",
+                &[("e", last)],
+            ));
         }
-        r?;
-        if q.status()? != "running" {
-            q.execute("cont", None)?;
-        }
-        Ok(())
+        Err(last)
     } else {
         if running {
             kill(lib, &m.id)?;
@@ -627,13 +905,34 @@ pub fn snapshot_load(lib: &Library, m: &Machine, host: &Host, tag: &str, with_me
     }
 }
 
+/// Loads a snapshot with memory into the running (paused) QEMU and lets it run.
+fn load_into_running(lib: &Library, m: &Machine, tag: &str) -> Result<(), String> {
+    let mut q = qmp(lib, &m.id)?;
+    patient(lib, m, &mut q);
+    let job = format!("load-{tag}");
+    let off = vdagent_off(&mut q, m);
+    let r = q
+        .execute("snapshot-load", Some(json!({ "job-id": job, "tag": tag, "vmstate": "disk0", "devices": disk_nodes(m) })))
+        .and_then(|_| q.wait_job(&job, job_wait(m)))
+        .map_err(explain_snapshot);
+    if off {
+        vdagent_on(&mut q);
+    }
+    r?;
+    unplug_cable(&mut q, m);
+    if q.status()? != "running" {
+        q.execute("cont", None)?;
+    }
+    Ok(())
+}
+
 pub fn snapshot_delete(lib: &Library, m: &Machine, tag: &str) -> Result<(), String> {
     if is_running(lib, &m.id) {
         let mut q = qmp(lib, &m.id)?;
-        q.set_timeout(Duration::from_secs(600));
+        patient(lib, m, &mut q);
         let job = format!("del-{tag}");
         q.execute("snapshot-delete", Some(json!({ "job-id": job, "tag": tag, "devices": disk_nodes(m) })))?;
-        q.wait_job(&job, Duration::from_secs(600))
+        q.wait_job(&job, job_wait(m))
     } else {
         for d in &m.disks {
             img_snapshot(&lib.disk_path(m, d), "-d", tag)?;
@@ -644,12 +943,17 @@ pub fn snapshot_delete(lib: &Library, m: &Machine, tag: &str) -> Result<(), Stri
 
 /// The snapshot tags inside a disk file (to reconcile machine.json with the disk).
 pub fn disk_snapshots(path: &Path) -> Vec<String> {
-    let Ok(out) = Command::new(QEMU_IMG).args(["snapshot", "-U", "-l"]).arg(path).output() else { return vec![] };
+    let Ok(out) = Command::new(qemu_img_bin()).args(["snapshot", "-U", "-l"]).arg(path).output() else { return vec![] };
     String::from_utf8_lossy(&out.stdout).lines().skip(2).filter_map(|l| l.split_whitespace().nth(1).map(String::from)).collect()
 }
 
+/// Deletes a snapshot from a disk file of a machine that is off.
+pub fn delete_disk_snapshot(disk: &Path, tag: &str) -> Result<(), String> {
+    img_snapshot(disk, "-d", tag)
+}
+
 fn img_snapshot(disk: &Path, op: &str, tag: &str) -> Result<(), String> {
-    let out = Command::new(QEMU_IMG).args(["snapshot", op, tag]).arg(disk).output().map_err(|e| e.to_string())?;
+    let out = Command::new(qemu_img_bin()).args(["snapshot", op, tag]).arg(disk).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -661,13 +965,13 @@ fn img_snapshot(disk: &Path, op: &str, tag: &str) -> Result<(), String> {
 /// back where it was.
 pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(Duration::from_secs(600));
+    patient(lib, m, &mut q);
     let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-saved", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
     let _ = q.wait_job("del-saved", Duration::from_secs(60));
     let off = vdagent_off(&mut q, m);
     let r = q
         .execute("snapshot-save", Some(json!({ "job-id": "save-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
-        .and_then(|_| q.wait_job("save-state", Duration::from_secs(600)))
+        .and_then(|_| q.wait_job("save-state", job_wait(m)))
         .map_err(explain_snapshot);
     if let Err(e) = r {
         if off {
@@ -675,6 +979,8 @@ pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
         }
         return Err(e);
     }
+    record_card(lib, &m.id, SAVED_STATE_TAG);
+    crate::taint::record(lib, &m.id, SAVED_STATE_TAG);
     drop(q);
     kill(lib, &m.id)
 }
@@ -684,25 +990,51 @@ pub fn start_or_resume(lib: &Library, m: &Machine, host: &Host) -> Result<Notice
     if !m.saved_state {
         return start(lib, m, host, StartOptions::default());
     }
-    let n = start(lib, m, host, StartOptions { paused: true })?;
+    // the sound card the state was saved with — or, an older state without the record, each card in turn
+    let cards = match recorded_card(lib, &m.id, SAVED_STATE_TAG) {
+        Some(c) => vec![c],
+        None => SoundCard::candidates(m),
+    };
+    let mut notes = vec![];
+    let mut loaded: Result<(), String> = Err(String::new());
+    for (i, card) in cards.iter().enumerate() {
+        if is_running(lib, &m.id) {
+            kill(lib, &m.id)?;
+        }
+        notes = start(lib, m, host, StartOptions { paused: true, sound_card: Some(*card) })?;
+        let mut q = qmp(lib, &m.id)?;
+        patient(lib, m, &mut q);
+        let off = vdagent_off(&mut q, m);
+        loaded = q
+            .execute("snapshot-load", Some(json!({ "job-id": "load-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
+            .and_then(|_| q.wait_job("load-state", job_wait(m)));
+        if off {
+            vdagent_on(&mut q);
+        }
+        match &loaded {
+            Ok(()) => break,
+            Err(e) if devices_differ(e) && i + 1 < cards.len() => continue,
+            Err(_) => break,
+        }
+    }
     let mut q = qmp(lib, &m.id)?;
-    q.set_timeout(Duration::from_secs(600));
-    let off = vdagent_off(&mut q, m);
-    let loaded = q
-        .execute("snapshot-load", Some(json!({ "job-id": "load-state", "tag": SAVED_STATE_TAG, "vmstate": "disk0", "devices": disk_nodes(m) })))
-        .and_then(|_| q.wait_job("load-state", Duration::from_secs(600)));
-    if off {
-        vdagent_on(&mut q);
+    unplug_cable(&mut q, m);
+    // a state that did not load leaves the machine half-way: it starts over from the firmware (a cold boot)
+    if loaded.is_err() {
+        let _ = q.execute("system_reset", None);
     }
     if q.status().ok().as_deref() != Some("running") {
         q.execute("cont", None)?;
     }
     let _ = q.execute("snapshot-delete", Some(json!({ "job-id": "del-state", "tag": SAVED_STATE_TAG, "devices": disk_nodes(m) })));
     let _ = q.wait_job("del-state", Duration::from_secs(120));
+    if loaded.is_ok() {
+        crate::taint::loaded(lib, m, SAVED_STATE_TAG);
+    }
     match loaded {
-        Ok(()) => Ok(n),
-        // the state did not load (the settings changed since?): the machine starts fresh, and says so
-        Err(e) => Ok([n, vec![trf("The saved state could not be resumed ({e}); the machine started fresh.", &[("e", e)])]].concat()),
+        Ok(()) => Ok(notes),
+        // the state did not load with any sound card (the settings changed since?): the machine starts fresh, and says
+        Err(e) => Ok([notes, vec![trf("The saved state could not be resumed ({e}); the machine started fresh.", &[("e", e)])]].concat()),
     }
 }
 
@@ -727,6 +1059,7 @@ mod tests {
             free_bytes: 0,
             vsock: true,
             render_node: Some("/dev/dri/renderD128".into()),
+            netguard: Some(b"guard"),
         }
     }
 
@@ -767,6 +1100,10 @@ mod tests {
         assert!(a.contains("qemu-vdagent,id=vdagent0,clipboard=on") && a.contains("name=com.redhat.spice.0,id=vdport0"));
         assert!(a.contains("mount_tag=raiz,security_model=none,id=fs0,readonly=on"));
         assert!(a.contains("-audiodev pa,id=snd0") && a.contains("hda-output"));
+        // no audio server here now: the same card, with QEMU's silent backend
+        let lib = Library { root: "/lib".into() };
+        let silent = command_line(&m, &lib, &host(), &run_paths(&lib, &m.id), StartOptions::default(), &[], "none").join(" ");
+        assert!(silent.contains("-audiodev none,id=snd0") && silent.contains("hda-output"), "{silent}");
         assert!(a.ends_with(&format!("-pidfile {}", run_paths(&Library { root: "/lib".into() }, "lab").pid.display())));
         assert!(!a.contains(" -S "));
     }
@@ -783,7 +1120,8 @@ mod tests {
         h.kvm = false;
         let a = args(&m, &h);
         assert!(!a.contains("pflash"));
-        assert!(a.contains("-nic none"));
+        // no network: the card stays (snapshots with memory), restricted, and no port is forwarded
+        assert!(a.contains("-nic user,id=net0,model=virtio-net-pci,restrict=on "), "{a}");
         assert!(!a.contains("vdagent"));
         assert!(!a.contains("audiodev"));
         assert!(a.contains("-accel tcg -cpu max"));
@@ -791,6 +1129,122 @@ mod tests {
         let a = args(&m, &host());
         assert!(a.contains("q35,smm=on") && a.contains("file=/fw/SEC.fd") && a.contains("efivars-secure.fd"));
         assert!(a.contains("-cpu host "), "nested keeps vmx: {a}");
+    }
+
+    #[test]
+    fn the_network_mode_never_changes_the_devices() {
+        let mut m = Machine::new("n", "N");
+        m.forwards.push(PortForward { proto: "tcp".into(), host: 2222, guest: 22, label: String::new() });
+        let mut lines = vec![];
+        for mode in [NetworkMode::Nat, NetworkMode::InternetOnly, NetworkMode::None] {
+            m.network = mode;
+            let a = args(&m, &host());
+            let nic = a.split(" -nic ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+            // everything but the user network's options is the same
+            lines.push(a.replace(&nic, "NIC"));
+            match mode {
+                NetworkMode::Nat => assert_eq!(nic, "user,id=net0,model=virtio-net-pci,hostfwd=tcp::2222-:22"),
+                // the forwarded port listens on this computer only, not on the home network
+                NetworkMode::InternetOnly => assert_eq!(nic, "user,id=net0,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22"),
+                NetworkMode::None => assert_eq!(nic, "user,id=net0,model=virtio-net-pci,restrict=on"),
+            }
+        }
+        assert!(lines.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn an_agent_does_not_start_a_machine_with_network_on_a_network_kept_off_the_agents() {
+        let mut m = Machine::new("c", "C");
+        m.network = NetworkMode::InternetOnly;
+        assert!(agent_blocked(&m, true, "Celular de Ana").unwrap().contains("Celular de Ana"));
+        assert!(agent_blocked(&m, false, "Celular de Ana").is_none(), "the person decides for themselves");
+        assert!(agent_blocked(&m, true, "").is_none(), "not on a blocked network");
+        m.network = NetworkMode::Nat;
+        assert!(agent_blocked(&m, true, "Celular de Ana").is_some());
+        m.network = NetworkMode::None;
+        assert!(agent_blocked(&m, true, "Celular de Ana").is_none(), "no network: fine");
+    }
+
+    #[test]
+    fn a_snapshot_s_sound_card_is_recorded_and_used() {
+        let d = std::env::temp_dir().join(format!("kvd-placa-{}", std::process::id()));
+        let lib = Library::at(&d);
+        let mut m = Machine::new("s", "S");
+        m.sound = true;
+        std::fs::create_dir_all(lib.dir("s")).unwrap();
+        // nothing recorded (an older snapshot): the machine's own card first, then each other
+        assert_eq!(recorded_card(&lib, "s", "s1"), None);
+        assert_eq!(SoundCard::candidates(&m), vec![SoundCard::Output, SoundCard::None, SoundCard::Duplex]);
+        // the card the running QEMU had is kept with the snapshot
+        let run = run_paths(&lib, "s").dir;
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("placa-de-som"), SoundCard::None.word()).unwrap();
+        record_card(&lib, "s", "s1");
+        assert_eq!(recorded_card(&lib, "s", "s1"), Some(SoundCard::None));
+        // and the start for that snapshot has that card, whatever the machine's settings say now
+        let paths = run_paths(&lib, "s");
+        let with = command_line(&m, &lib, &host(), &paths, StartOptions { paused: true, sound_card: Some(SoundCard::None) }, &[], "pa").join(" ");
+        assert!(!with.contains("intel-hda"), "{with}");
+        let own = command_line(&m, &lib, &host(), &paths, StartOptions::default(), &[], "pa").join(" ");
+        assert!(own.contains("hda-output"));
+        assert!(devices_differ("qemu-system-x86_64: Unknown savevm section or instance 'hda-audio' 0"));
+        assert!(devices_differ("Error -22 while loading VM state"));
+        assert!(!devices_differ("Disk full"));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn bigger_machines_get_more_time_for_their_memory() {
+        let mut m = Machine::new("x", "X");
+        m.memory_mb = 512;
+        assert_eq!(answer_wait(&m), Duration::from_secs(120));
+        m.memory_mb = 32 * 1024;
+        assert_eq!(answer_wait(&m), Duration::from_secs(120 + 32 * 30));
+        assert_eq!(job_wait(&m), Duration::from_secs(32 * 120));
+    }
+
+    #[test]
+    fn the_loader_s_variables_do_not_reach_qemu() {
+        let keys = ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "GCONV_PATH", "GIO_EXTRA_MODULES", "HOME", "PATH", "XDG_RUNTIME_DIR"];
+        let out = loader_vars(keys.iter().map(std::ffi::OsString::from));
+        assert_eq!(out, ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "GCONV_PATH", "GIO_EXTRA_MODULES"].map(std::ffi::OsString::from).to_vec());
+    }
+
+    #[test]
+    fn the_process_s_program_is_compared() {
+        let me = std::process::id() as i32;
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        assert!(same_exe(me, &exe));
+        assert!(!same_exe(me, Path::new("/usr/bin/sh")), "another program");
+    }
+
+    #[test]
+    fn code_from_outside_the_system_is_found() {
+        let maps = "55d0-55d1 r-xp 0 103:07 1 /usr/bin/qemu-system-x86_64\n\
+                    7f00-7f01 r-xp 0 103:07 2 /usr/lib/x86_64-linux-gnu/libc.so.6\n\
+                    7f02-7f03 r--p 0 103:07 3 /home/ana/dados.bin\n\
+                    7f04-7f05 r-xp 0 0:5 4 /run/user/1000/kalango-virtualdesk/x/c/netguard.so\n\
+                    7f06-7f07 r-xp 0 0:0 0 [vdso]\n";
+        let guard = PathBuf::from("/run/user/1000/kalango-virtualdesk/x/c/netguard.so");
+        assert_eq!(foreign_code(maps, std::slice::from_ref(&guard)), None, "the system's code, data files and the guard");
+        assert_eq!(foreign_code(maps, &[]), Some(guard.display().to_string()), "the guard is only allowed where we put it");
+        let evil = format!("{maps}7f08-7f09 r-xp 0 103:07 5 /home/ana/.local/lib/libmal.so\n");
+        assert_eq!(foreign_code(&evil, &[guard]), Some("/home/ana/.local/lib/libmal.so".into()));
+    }
+
+    #[test]
+    fn internet_only_without_its_guard_does_not_start() {
+        let d = std::env::temp_dir().join(format!("kvd-guard-{}", std::process::id()));
+        let lib = Library::at(&d);
+        let mut m = Machine::new("g", "G");
+        m.network = NetworkMode::InternetOnly;
+        let mut h = host();
+        h.netguard = None;
+        let e = start(&lib, &m, &h, StartOptions::default()).unwrap_err();
+        assert!(e.contains("libkalango_netguard.so"), "{e}");
+        assert!(!run_paths(&lib, "g").pid.exists(), "nothing was started");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
