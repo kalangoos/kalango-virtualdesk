@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/marca/logo-kalango-virtualdesk.png" alt="Logo do Kalango VirtualDesk" width="200">
+</p>
+
 # Kalango VirtualDesk
 
 O app de máquinas virtuais do [KalangoOS](https://github.com/kalangoos): crie máquinas a partir de um `.iso`, de um
