@@ -41,6 +41,9 @@ pub struct Library {
 }
 
 impl Library {
+    /// The person's library. Opening it never creates its folder: that happens only when a machine is made (created,
+    /// imported or copied — `save`, `create`, `import_disk`), so starting the window, listing or asking about machines
+    /// leaves the person's home as it was.
     pub fn open_default() -> Library {
         let root = match std::env::var_os("KALANGO_VIRTUALDESK_DIR") {
             Some(d) => PathBuf::from(d),
@@ -49,22 +52,16 @@ impl Library {
         Library::at(root)
     }
 
-    /// The library as `open_default` finds it, without making its folder (to look a machine up: a question about a
-    /// machine never creates the person's library).
+    /// The same as `open_default` (kept for the callers that only look a machine up).
     pub fn existing_default() -> Library {
-        let root = match std::env::var_os("KALANGO_VIRTUALDESK_DIR") {
-            Some(d) => PathBuf::from(d),
-            None => data_home().join("kalango/virtualdesk/maquinas"),
-        };
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
-        Library { root }
+        Library::open_default()
     }
 
+    /// A library at a folder, without creating it.
     pub fn at(root: impl Into<PathBuf>) -> Library {
         let root = root.into();
-        let _ = std::fs::create_dir_all(&root);
         // absolute: QEMU runs in the background from "/", so every path it gets must be absolute
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let root = std::fs::canonicalize(&root).unwrap_or_else(|_| if root.is_absolute() { root.clone() } else { std::env::current_dir().unwrap_or_default().join(&root) });
         Library { root }
     }
 
@@ -182,7 +179,7 @@ impl Library {
             m.disks[i].file = file;
         }
         // UEFI variables and snapshot pictures come along
-        for extra in ["efivars.fd", "thumb.png", "placas-de-som.json"] {
+        for extra in ["efivars.fd", "thumb.png", "placas-de-som.json", "discos-dos-snapshots.json"] {
             let f = self.dir(&src.id).join(extra);
             if f.exists() {
                 let _ = std::fs::copy(&f, dir.join(extra));
@@ -252,6 +249,35 @@ impl Library {
         }
         walk(&self.dir(id))
     }
+}
+
+/// The person's ~/.config/kalango, from passwd — the folder kalangod protects from the agents. Never
+/// XDG_CONFIG_HOME: a session can point that anywhere, and the agents' rules (agentes.json, rede.json) must stay where
+/// agents cannot write. (Tests, which must not touch the real home, name their own folder in
+/// KALANGO_VIRTUALDESK_TEST_CONFIG; kalangod clears the environment of what it runs, so this never reaches an agent's
+/// call on an installed system.)
+pub fn kalango_config_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("KALANGO_VIRTUALDESK_TEST_CONFIG").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return d;
+    }
+    passwd_home().join(".config/kalango")
+}
+
+/// The home in passwd for this user (HOME only if passwd has none).
+pub fn passwd_home() -> PathBuf {
+    // SAFETY: getpwuid_r writes into the buffers given; the result is read only when it points at `pw`
+    unsafe {
+        let mut pw: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0 as libc::c_char; 16384];
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        if libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) == 0 && !out.is_null() && !pw.pw_dir.is_null() {
+            let d = std::ffi::CStr::from_ptr(pw.pw_dir).to_string_lossy().to_string();
+            if !d.is_empty() {
+                return PathBuf::from(d);
+            }
+        }
+    }
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
 
 fn data_home() -> PathBuf {
@@ -422,6 +448,8 @@ pub fn check_run_dir(base: &Path, dir: &Path) -> Result<(), String> {
 
 pub fn free_space(p: &Path) -> u64 {
     use std::ffi::CString;
+    // (the library's folder may not exist yet: the space where it will be made)
+    let Some(p) = p.ancestors().find(|a| a.exists()) else { return 0 };
     let Ok(c) = CString::new(p.as_os_str().as_encoded_bytes()) else { return 0 };
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0 {

@@ -60,7 +60,7 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
 
 /// What KalangoOS's agents may do with the machines (frame 26): one row per group of `vm.*` tools, with when it asks.
 fn agents(ui: &Rc<Ui>) -> gtk::Box {
-    use crate::tools::{ask_for, set_ask, Ask, GROUPS, TOOLS};
+    use crate::tools::{ask_for, copies_ask, set_ask, set_copies_ask, Ask, CROSSING_GROUPS, GROUPS, TOOLS};
     let g = group(tr("What the agents can do"));
     g.append(&para(tr("What KalangoOS's agents can do with VirtualDesk (MCP tools through kalangod)."), "ka-texto2"));
     let grid = gtk::Grid::new();
@@ -68,7 +68,7 @@ fn agents(ui: &Rc<Ui>) -> gtk::Box {
     grid.set_column_spacing(18);
     grid.set_row_spacing(10);
     grid.set_margin_top(12);
-    for (i, h) in [tr("Tool"), tr("What it does"), tr("Level"), tr("Asks for approval")].iter().enumerate() {
+    for (i, h) in [tr("Tool"), tr("What it does"), tr("Level"), tr("Asks for approval"), tr("On sandbox copies")].iter().enumerate() {
         grid.attach(&caps(h), i as i32, 0, 1, 1);
     }
     let level = |r: u8, group: &str| -> (String, &'static str) {
@@ -122,10 +122,38 @@ fn agents(ui: &Rc<Ui>) -> gtk::Box {
             }
         });
         grid.attach(&sel, 3, r, 1, 1);
+        // on sandbox copies (frame 38): a choice only where something of the person's crosses into or out of a copy
+        if CROSSING_GROUPS.contains(group_id) {
+            let copts = [Ask::Always, Ask::Never];
+            let cw = [tr("asks every time").to_string(), tr("never").to_string()];
+            let cs = select(&cw, copts.iter().position(|a| *a == copies_ask(group_id)).unwrap_or(0));
+            let (u, gid) = (ui.clone(), group_id.to_string());
+            cs.connect_selected_notify(move |d| {
+                if let Some(a) = copts.get(d.selected() as usize) {
+                    match set_copies_ask(&gid, *a) {
+                        Ok(()) => u.toast(tr("Saved: the agents follow it from their next call."), None),
+                        Err(e) => u.toast(&e, None),
+                    }
+                }
+            });
+            grid.attach(&cs, 4, r, 1, 1);
+        } else {
+            let what = match *group_id {
+                "listar" | "captura_de_tela" => tr("only reads"),
+                "clonar" | "criar" => "—",
+                _ => tr("stays inside the copy"),
+            };
+            let l = label(what, "ka-fraco");
+            l.set_halign(gtk::Align::Start);
+            grid.attach(&l, 4, r, 1, 1);
+        }
     }
     g.append(&grid);
     let n = para(tr("The levels are kalangod's (1 read … 4 destructive); level 4 always asks. Everything an agent does goes to the system timeline, with Undo when it can be undone."), "ka-fraco");
     n.set_margin_top(10);
+    g.append(&n);
+    let n = para(tr("On sandbox copies: what goes into or out of a copy asks every time — an approval “the first time” on your machines does not count for a copy. “Never” applies only to what you choose here. The microphone, the clipboard and a network wider than “internet only” always ask; a disc goes into a copy only from the window."), "ka-fraco");
+    n.set_margin_top(6);
     g.append(&n);
     g
 }

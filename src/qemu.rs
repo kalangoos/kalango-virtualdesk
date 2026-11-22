@@ -128,6 +128,25 @@ pub fn recorded_card(lib: &Library, id: &str, tag: &str) -> Option<SoundCard> {
 }
 
 /// Records the card the running QEMU has for a snapshot just taken.
+fn discs_file(lib: &Library, id: &str) -> PathBuf {
+    lib.dir(id).join("discos-dos-snapshots.json")
+}
+
+/// The disc that was in the drive when a snapshot with memory was taken (its memory may hold what the machine read
+/// from it): Some("") for none, None when not recorded (an older snapshot).
+pub fn recorded_disc(lib: &Library, id: &str, tag: &str) -> Option<String> {
+    let v: serde_json::Value = std::fs::read(discs_file(lib, id)).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
+    v[tag].as_str().map(str::to_string)
+}
+
+fn record_disc(lib: &Library, id: &str, tag: &str) {
+    let disc = lib.load(id).ok().and_then(|m| m.cdrom).unwrap_or_default();
+    let p = discs_file(lib, id);
+    let mut v: serde_json::Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+    v[tag] = json!(disc);
+    let _ = std::fs::write(&p, v.to_string());
+}
+
 fn record_card(lib: &Library, id: &str, tag: &str) {
     let Some(card) = std::fs::read_to_string(run_paths(lib, id).dir.join("placa-de-som")).ok().and_then(|w| SoundCard::from_word(w.trim())) else { return };
     let p = cards_file(lib, id);
@@ -831,6 +850,7 @@ pub fn snapshot_save(lib: &Library, m: &Machine, tag: &str) -> Result<bool, Stri
         }
         if r.is_ok() {
             record_card(lib, &m.id, tag);
+            record_disc(lib, &m.id, tag);
         }
         r.map(|_| true)
     } else {
@@ -964,6 +984,7 @@ pub fn save_state_and_close(lib: &Library, m: &Machine) -> Result<(), String> {
         return Err(e);
     }
     record_card(lib, &m.id, SAVED_STATE_TAG);
+    record_disc(lib, &m.id, SAVED_STATE_TAG);
     drop(q);
     kill(lib, &m.id)
 }

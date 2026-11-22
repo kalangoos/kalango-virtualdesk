@@ -47,11 +47,19 @@ cargo test --release       # testes automáticos
   ligadas quando o computador entra numa rede assim. Só uma máquina marcada como "Modelo para sandboxes" (Ajustes ›
   Geral) pode ser copiada por um agente pedindo só na primeira vez. O QEMU vem só das pastas do sistema
   (`/usr/bin`…), e uma máquina cujo QEMU carrega código de fora das pastas do sistema é desligada.
-- O que entra numa cópia de sandbox ou sai dela (arquivos, CD, pastas, dispositivos, microfone, área de
-  transferência, rede maior que "só internet") pergunta toda vez: a aprovação da "primeira vez" nas máquinas da
-  pessoa não vale para a cópia. Só "nunca" escolhido explicitamente para as cópias (`"copias": {"<grupo>": "nunca"}`
-  em `$XDG_CONFIG_HOME/kalango/virtualdesk/agentes.json`) dispensa a pergunta. O CD só aceita imagem de disco (ISO
-  9660, UDF ou tabela de partições).
+- O que entra numa cópia de sandbox ou sai dela (arquivos, pastas, ajustes que ligam a cópia a coisas suas) pergunta
+  toda vez: a aprovação da "primeira vez" nas suas máquinas não vale para a cópia. Em Ajustes › O que os agentes
+  podem fazer, a coluna "Em cópias de sandbox" deixa escolher "nunca" por grupo (vm.ajustes, vm.pastas,
+  vm.copiar_arquivo); o padrão é perguntar sempre. Microfone, área de transferência e rede maior que "só internet"
+  perguntam sempre. Numa cópia, um CD só entra pela janela, escolhido por você (um agente faria qualquer arquivo
+  parecer uma imagem de disco); nas suas máquinas, um agente só põe no CD uma imagem de disco (ISO 9660, UDF ou
+  tabela de partições). A cópia nunca leva o CD do modelo; se o snapshot do modelo foi tirado com um arquivo que não
+  é imagem de disco no CD, a cópia liga do disco em vez de carregar a memória. Renomear uma máquina sua pergunta
+  sempre (o nome é o que as aprovações seguintes mostram).
+- As escolhas sobre os agentes (`agentes.json`, `rede.json`) ficam em `~/.config/kalango/virtualdesk/`, a pasta pessoal
+  do passwd — a mesma que o kalangod protege dos agentes —, nunca em `$XDG_CONFIG_HOME`.
+- Abrir o programa (janela ou linha de comando) não cria nada na sua pasta pessoal: a pasta das máquinas nasce com a
+  primeira máquina.
 - Máquinas: `$XDG_DATA_HOME/kalango/virtualdesk/maquinas/<máquina>/` (`machine.json`, `disk.qcow2`, variáveis
   UEFI, imagens dos snapshots). Imagens baixadas: `…/virtualdesk/imagens/`.
 - Sockets de cada máquina ligada: `$XDG_RUNTIME_DIR/kalango-virtualdesk/`.

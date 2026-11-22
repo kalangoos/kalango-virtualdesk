@@ -179,11 +179,9 @@ pub const GROUPS: &[(&str, Ask)] = &[
     ("desligar", Ask::Always),
 ];
 
+/// The person's choices for the agents: in ~/.config/kalango (from passwd), the folder kalangod protects.
 pub fn policy_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config"));
-    base.join("kalango/virtualdesk/agentes.json")
+    crate::library::kalango_config_dir().join("virtualdesk/agentes.json")
 }
 
 fn policy_file() -> Value {
@@ -197,6 +195,30 @@ pub fn ask_for(group: &str) -> Ask {
         return Ask::Always;
     }
     policy_file()["grupos"][group].as_str().and_then(Ask::parse).unwrap_or(default)
+}
+
+/// The groups where something of the person's can go into or out of a sandbox copy: the ones with a choice for
+/// copies (VirtualDesk › Ajustes › O que os agentes podem fazer).
+pub const CROSSING_GROUPS: &[&str] = &["ajustes", "pastas", "copiar_arquivo"];
+
+/// What the person chose for a group on sandbox copies: always ask (the default), or never — only when chosen
+/// explicitly for copies (`copias.GROUP` in agentes.json); the choice for the person's own machines never counts.
+pub fn copies_ask(group: &str) -> Ask {
+    match policy_file()["copias"][group].as_str() {
+        Some(w) if w == Ask::Never.id() && CROSSING_GROUPS.contains(&group) => Ask::Never,
+        _ => Ask::Always,
+    }
+}
+
+pub fn set_copies_ask(group: &str, a: Ask) -> Result<(), String> {
+    if !CROSSING_GROUPS.contains(&group) || !matches!(a, Ask::Never | Ask::Always) {
+        return Err("only never or always, for the groups that cross into a copy".into());
+    }
+    let mut v = policy_file();
+    v["copias"][group] = json!(a.id());
+    let p = policy_path();
+    std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| e.to_string())
 }
 
 pub fn set_ask(group: &str, a: Ask) -> Result<(), String> {
@@ -256,8 +278,16 @@ fn decide(name: &str, args: &Value) -> Result<(bool, String, bool), String> {
         // something of the person's crossing into or out of a copy that reaches the internet: never the "first time"
         // memory of ordinary calls (an approval on the person's own machine is not one for this), and never written to
         // it. It asks every time, unless the person chose "never" for copies explicitly (copias.GROUP in the file)
-        let never = policy_file()["copias"][t.group].as_str() == Some(Ask::Never.id());
-        return Ok(if never { (false, String::new(), false) } else { (true, why, false) });
+        return Ok(if copies_ask(t.group) == Ask::Never { (false, String::new(), false) } else { (true, why, false) });
+    }
+    // renaming one of the person's machines asks every time: the name is what later approval cards show, so a
+    // "first time" pass for settings must not let an agent change what those cards mean
+    if name == "vm.ajustes" && args["novo_nome"].as_str().is_some_and(|n| !n.trim().is_empty()) {
+        if let Ok(m) = machine(&Library::existing_default(), args) {
+            if m.sandbox_of.is_none() {
+                return Ok((true, trf("renaming your machine {n} changes what later approvals show", &[("n", m.name.clone())]), false));
+            }
+        }
     }
     let a = ask_for(t.group);
     Ok(match a {
@@ -639,7 +669,7 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
         return Err(trf("there is already a machine called “{n}”", &[("n", name.clone())]));
     }
     let mut m = lib.clone_machine(&src, &name)?;
-    let memory_ok = make_sandbox(&mut m, &src.id, network);
+    let mut memory_ok = make_sandbox(&mut m, &src.id, network);
     lib.save(&m)?;
     let copied_ms = t0.elapsed().as_millis() as u64;
     let mut started = false;
@@ -650,6 +680,10 @@ fn clone_template(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> 
         let snap = m.snapshot(key).or_else(|| m.snapshots.iter().find(|s| s.name == key)).cloned().ok_or_else(|| trf("there is no snapshot “{s}”", &[("s", key.to_string())]))?;
         // a template drawn by this computer's GPU (virgl) has that card in its memory: the copy, with the plain card,
         // starts from the snapshot's disk instead (it boots)
+        // a snapshot whose memory was taken with a file in the drive that is not a disc image (the window takes any
+        // file) may hold what the machine read from it: the copy boots from the snapshot's disk instead. With a
+        // real disc image, the memory loads and the copy's drive is simply empty
+        memory_ok &= memory_free_of_files(lib, &src, &snap.tag);
         let r = if snap.with_memory && memory_ok {
             qemu::snapshot_load(lib, &m, host, &snap.tag, true).map_err(qemu::explain_snapshot)
         } else {
@@ -693,6 +727,14 @@ pub fn is_disc_image(p: &Path) -> bool {
     iso_udf || ((ext == "img" || ext == "raw" || ext == "iso") && (mbr || gpt))
 }
 
+/// Whether a template's snapshot with memory can be given to a copy: not when a file that is not a disc image was in
+/// its drive when it was taken (its memory may hold what the machine read from it). Older snapshots, with nothing
+/// recorded, go by the template's drive now.
+pub fn memory_free_of_files(lib: &Library, template: &Machine, tag: &str) -> bool {
+    let disc = qemu::recorded_disc(lib, &template.id, tag).or_else(|| template.cdrom.clone()).unwrap_or_default();
+    disc.is_empty() || is_disc_image(Path::new(&disc))
+}
+
 /// Whether a new copy's name would be another machine's id or name (a tool naming it would then mean that one).
 pub fn name_taken(all: &[Machine], name: &str) -> bool {
     all.iter().any(|x| x.id.eq_ignore_ascii_case(name) || x.name.eq_ignore_ascii_case(name) || x.id == crate::model::slug(name))
@@ -709,6 +751,10 @@ pub fn make_sandbox(m: &mut Machine, template: &str, network: NetworkMode) -> bo
     m.template = false;
     m.shared.clear();
     m.usb.clear();
+    // the drive: a template's disc is whatever the person put there (any file, from the window); the copy runs what
+    // an agent chose, so it never gets it
+    m.cdrom = None;
+    m.boot_cd_first = false;
     // the sound card with a microphone (hda-duplex) is another device than without (hda-output): its memory would
     // not load in the copy, which then boots from the snapshot's disk, like a virgl one
     let mic_card = m.microphone && m.sound;
@@ -842,6 +888,11 @@ fn adjust(lib: &Library, host: &Host, a: &Value) -> Result<Out, String> {
             .filter(|c| !c.is_empty())
             .map(|c| std::fs::canonicalize(c).map(|p| p.display().to_string()).map_err(|e| format!("{c}: {e}")))
             .transpose()?;
+        // on a sandbox copy a disc goes in only from the window, chosen by the person: an agent could make any file
+        // look like a disc image (the magic bytes are plain text), and the copy runs what an agent chose
+        if iso.is_some() && m.sandbox_of.is_some() {
+            return Err(tr("On a sandbox copy a disc goes in only from the window (Settings › Disks), chosen by you.").into());
+        }
         // only a disc image goes into the CD/DVD drive: any other file of the person's would be read by the machine
         if let Some(f) = &iso {
             if !is_disc_image(Path::new(f)) {
@@ -1099,7 +1150,7 @@ mod tests {
     fn only_a_call_that_asked_the_first_time_is_remembered() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("kvd-lembrar-{}", std::process::id()));
-        std::env::set_var("XDG_CONFIG_HOME", &d);
+        std::env::set_var("KALANGO_VIRTUALDESK_TEST_CONFIG", d.join("kalango"));
         std::env::set_var("KALANGO_VIRTUALDESK_DIR", d.join("maquinas"));
         std::env::set_var("KALANGO_CHAMADOR", "/usr/bin/agente-lembrar");
         let lib = Library::open_default();
@@ -1136,15 +1187,30 @@ mod tests {
         // even when the person said "never" for settings in general; only "never" for copies, explicitly, does
         set_ask("ajustes", Ask::Never).unwrap();
         assert!(needs_approval("vm.ajustes", &cd).unwrap().0);
-        let mut v = policy_file();
-        v["copias"]["ajustes"] = json!("nunca");
-        std::fs::write(policy_path(), v.to_string()).unwrap();
+        set_copies_ask("ajustes", Ask::Never).unwrap();
         assert!(!needs_approval("vm.ajustes", &cd).unwrap().0, "the person's explicit choice for copies");
+        assert!(set_copies_ask("ligar", Ask::Never).is_err(), "only the groups that cross have the choice");
+        set_copies_ask("ajustes", Ask::Always).unwrap();
+        assert!(needs_approval("vm.ajustes", &cd).unwrap().0);
+        // renaming the person's own machine asks every time, even after settings were approved the first time
+        set_ask("ajustes", Ask::FirstTime).unwrap();
+        assert!(!needs_approval("vm.ajustes", &json!({"id": "minha-l", "cpus": 1})).unwrap().0, "remembered");
+        let ren = decide("vm.ajustes", &json!({"id": "minha-l", "novo_nome": "outra"})).unwrap();
+        assert!(ren.0 && !ren.2, "a rename of the person's machine asks every time and is never remembered");
+        assert!(needs_approval("vm.ajustes", &json!({"maquina": "minha-l", "novo_nome": "outra"})).unwrap().0, "named by maquina");
+        assert!(!needs_approval("vm.ajustes", &json!({"id": "caixa-l", "novo_nome": "caixa-2"})).unwrap().0, "a copy's own name stays inside");
         // a new name that is another machine's is refused
         assert!(run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "novo_nome": "minha-l"})).is_err());
         assert!(run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "novo_nome": "caixa-l"})).is_ok(), "its own name");
-        // and a file that is not a disc image never goes in
-        assert!(run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "cd": iso})).err().unwrap_or_default().contains("disc image"));
+        // on a copy, a disc never comes from an agent's call (a disc image is easy to fake); ejecting is fine
+        let mut real = vec![0u8; 0x8000 + 2048];
+        real[0x8001..0x8006].copy_from_slice(b"CD001");
+        let fake = d.join("documento.iso");
+        std::fs::write(&fake, &real).unwrap();
+        assert!(run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "cd": fake})).err().unwrap_or_default().contains("window"));
+        assert!(run(&lib, "vm.ajustes", &json!({"id": "caixa-l", "cd": ""})).is_ok());
+        // on the person's machine, a file that is not a disc image never goes in
+        assert!(run(&lib, "vm.ajustes", &json!({"id": "minha-l", "cd": iso})).err().unwrap_or_default().contains("disc image"));
         std::env::remove_var("KALANGO_CHAMADOR");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1162,6 +1228,32 @@ mod tests {
         assert!(machine(&lib, &json!({"id": "copia", "maquina": "minha"})).is_err(), "two machines named at once");
         assert!(machine(&lib, &json!({"nome": "copia"})).is_err(), "nome is never which machine (vm.clonar's new name)");
         assert!(machine(&lib, &json!({})).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_copy_boots_from_disk_when_the_template_s_memory_saw_a_file() {
+        let d = std::env::temp_dir().join(format!("kvd-memoria-{}", std::process::id()));
+        let lib = Library::at(d.join("maquinas"));
+        let mut t = Machine::new("modelo", "modelo");
+        let iso = d.join("alpine.iso");
+        std::fs::create_dir_all(&d).unwrap();
+        let mut b = vec![0u8; 0x8000 + 2048];
+        b[0x8001..0x8006].copy_from_slice(b"CD001");
+        std::fs::write(&iso, &b).unwrap();
+        let secret = d.join("senhas.txt");
+        std::fs::write(&secret, "segredo").unwrap();
+        // nothing recorded (an older snapshot): the template's drive now decides
+        t.cdrom = Some(secret.display().to_string());
+        lib.save(&t).unwrap();
+        assert!(!memory_free_of_files(&lib, &t, "s1"));
+        t.cdrom = Some(iso.display().to_string());
+        assert!(memory_free_of_files(&lib, &t, "s1"), "a real disc image: the memory loads, the copy's drive is empty");
+        // recorded: what was in the drive when it was taken, whatever is there now
+        std::fs::write(lib.dir("modelo").join("discos-dos-snapshots.json"), json!({"s1": secret.display().to_string(), "s2": ""}).to_string()).unwrap();
+        assert!(!memory_free_of_files(&lib, &t, "s1"));
+        t.cdrom = Some(secret.display().to_string());
+        assert!(memory_free_of_files(&lib, &t, "s2"), "taken with the drive empty");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1234,6 +1326,8 @@ mod tests {
         m.gpu = GpuMode::Dedicated;
         m.gpu_device = Some("0000:0c:00.0".into());
         m.template = true;
+        m.cdrom = Some("/home/x/Documentos/senhas.txt".into());
+        m.boot_cd_first = true;
         let mut c = m.clone();
         // with the microphone, the template's memory does not fit the copy's devices: it boots from the disk
         assert!(!make_sandbox(&mut c, "modelo", NetworkMode::InternetOnly));
@@ -1244,6 +1338,7 @@ mod tests {
         assert!(!c.template, "a copy of a template is not a template");
         assert!(c.shared.is_empty() && c.usb.is_empty() && c.forwards.is_empty());
         assert!(!c.microphone && !c.clipboard);
+        assert!(c.cdrom.is_none() && !c.boot_cd_first, "the template's drive stays with the template");
         assert_eq!((c.gpu, c.gpu_device.clone()), (GpuMode::Basic, None));
         assert_eq!(c.network, NetworkMode::InternetOnly);
         // "no network" is kept in the copy's own file, so it survives a cold restart
@@ -1264,7 +1359,7 @@ mod tests {
     fn the_person_s_choices_decide_who_asks() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("kvd-tools-{}", std::process::id()));
-        std::env::set_var("XDG_CONFIG_HOME", &d);
+        std::env::set_var("KALANGO_VIRTUALDESK_TEST_CONFIG", d.join("kalango"));
         // the test's own library from the start (a question about a machine reads the library)
         std::env::set_var("KALANGO_VIRTUALDESK_DIR", d.join("maquinas"));
         assert!(!needs_approval("vm.listar", &json!({})).unwrap().0);

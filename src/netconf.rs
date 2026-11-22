@@ -16,11 +16,9 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The person's extra blocked networks: in ~/.config/kalango (from passwd), the folder kalangod protects.
 fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config"));
-    base.join("kalango/virtualdesk/rede.json")
+    crate::library::kalango_config_dir().join("virtualdesk/rede.json")
 }
 
 /// The variables for the guard, from the person's settings and the router.
