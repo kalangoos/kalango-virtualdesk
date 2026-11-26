@@ -3,6 +3,14 @@
   <id>os.kalango.VirtualDesk</id>
   <name>Kalango VirtualDesk</name>
   <summary>Máquinas virtuais no KalangoOS, sobre QEMU/KVM</summary>
+  <summary xml:lang="en">Virtual machines on KalangoOS, on QEMU/KVM</summary>
+  <summary xml:lang="de">Virtuelle Maschinen unter KalangoOS, auf Basis von QEMU/KVM</summary>
+  <summary xml:lang="es">Máquinas virtuales en KalangoOS, sobre QEMU/KVM</summary>
+  <summary xml:lang="fr">Machines virtuelles sous KalangoOS, avec QEMU/KVM</summary>
+  <summary xml:lang="it">Macchine virtuali su KalangoOS, con QEMU/KVM</summary>
+  <summary xml:lang="ja">KalangoOSの仮想マシン（QEMU/KVMベース）</summary>
+  <summary xml:lang="ru">Виртуальные машины в KalangoOS на базе QEMU/KVM</summary>
+  <summary xml:lang="zh_CN">KalangoOS 上基于 QEMU/KVM 的虚拟机</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <launchable type="desktop-id">os.kalango.VirtualDesk.desktop</launchable>
@@ -11,5 +19,13 @@
     <p>Crie máquinas de um .iso, de um sistema livre para baixar ou de uma cópia; rode-as numa janela,
     pause, tire snapshots com memória, compartilhe pastas, a área de transferência e dispositivos USB,
     e acompanhe o desempenho. Parte do KalangoOS.</p>
+    <p xml:lang="en">Create machines from an .iso, from a free system to download or from a copy; run them in a window, pause them, take snapshots with memory, share folders, the clipboard and USB devices, and follow the performance. Part of KalangoOS.</p>
+    <p xml:lang="de">Erstellen Sie Maschinen aus einer .iso-Datei, aus einem freien System zum Herunterladen oder aus einer Kopie; führen Sie sie in einem Fenster aus, pausieren Sie sie, erstellen Sie Snapshots mit Arbeitsspeicher, teilen Sie Ordner, die Zwischenablage und USB-Geräte und behalten Sie die Leistung im Blick. Teil von KalangoOS.</p>
+    <p xml:lang="es">Crea máquinas desde un .iso, desde un sistema libre para descargar o desde una copia; ejecútalas en una ventana, ponlas en pausa, haz instantáneas con memoria, comparte carpetas, el portapapeles y dispositivos USB, y sigue el rendimiento. Parte de KalangoOS.</p>
+    <p xml:lang="fr">Créez des machines à partir d'un .iso, d'un système libre à télécharger ou d'une copie ; lancez-les dans une fenêtre, mettez-les en pause, prenez des instantanés avec la mémoire, partagez des dossiers, le presse-papiers et des périphériques USB, et suivez les performances. Fait partie de KalangoOS.</p>
+    <p xml:lang="it">Crea macchine da un .iso, da un sistema libero da scaricare o da una copia; eseguile in una finestra, mettile in pausa, fai snapshot con la memoria, condividi cartelle, gli appunti e i dispositivi USB, e segui le prestazioni. Parte di KalangoOS.</p>
+    <p xml:lang="ja">ISOファイル、ダウンロードできるフリーなシステム、またはコピーからマシンを作成し、ウィンドウで実行、一時停止、メモリー込みのスナップショット作成、フォルダー・クリップボード・USBデバイスの共有、パフォーマンスの確認ができます。KalangoOSの一部です。</p>
+    <p xml:lang="ru">Создавайте машины из .iso, из свободной системы для загрузки или из копии; запускайте их в окне, ставьте на паузу, делайте снимки с памятью, открывайте общий доступ к папкам, буферу обмена и USB-устройствам и следите за производительностью. Часть KalangoOS.</p>
+    <p xml:lang="zh_CN">可从 .iso、可下载的自由系统或副本创建虚拟机；在窗口中运行、暂停、创建含内存的快照，共享文件夹、剪贴板和 USB 设备，并查看性能。KalangoOS 的一部分。</p>
   </description>
 </component>
