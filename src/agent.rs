@@ -66,10 +66,16 @@ impl Drop for Run {
     }
 }
 
+/// The engine's arguments for one request: the options, then `perguntar` and the request (the engine refuses free text
+/// without `perguntar` as an unknown command; an older engine reads `perguntar` as part of the request).
+fn engine_args(request: &str) -> [&str; 4] {
+    ["--json", "--autonomia=sempre", "perguntar", request]
+}
+
 pub fn start(request: &str) -> Result<Run, String> {
     let bin = binary().ok_or_else(|| tr("KalangoOS's agent engine (kalango-agente) is not installed on this computer.").to_string())?;
     let mut child = Command::new(bin)
-        .args(["--json", "--autonomia=sempre", request])
+        .args(engine_args(request))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -265,6 +271,11 @@ mod tests {
         assert_eq!(record_of(r#"{"registro": 7, "desfazivel": true}"#), Some((7, true)));
         assert_eq!(record_of("texto"), None);
         assert_eq!(plain("**Oficina** – `3.24`"), "Oficina – 3.24");
+    }
+
+    #[test]
+    fn the_request_goes_after_perguntar() {
+        assert_eq!(engine_args("instale o git"), ["--json", "--autonomia=sempre", "perguntar", "instale o git"]);
     }
 
     #[test]
